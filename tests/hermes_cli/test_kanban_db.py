@@ -428,6 +428,132 @@ def test_terminal_provider_exit_blocks_after_one_attempt_in_either_lane(kanban_h
         assert kb.get_task(conn, tid).status == "blocked"
 
 
+# ---------------------------------------------------------------------------
+# NoCommittedEnvironment: a worker whose boot died on "no dependency environment
+# is committed" (hermes_bootstrap prints the `hermes pm repair` remedy and
+# exits 1 — pm/environments.py says "no retry fixes it") is a deterministic
+# environment error. Retrying only reproduces the crash, so the card parks on
+# the FIRST death, and the spawn is refused up front when the resolved
+# workspace sits inside a hermes checkout with no committed environment.
+# ---------------------------------------------------------------------------
+
+NO_COMMITTED_ENV_LINE = (
+    "hermes: no dependency environment is committed for this install; run 'hermes pm repair'"
+)
+
+
+def _plant_worker_log(tid: str, text: str) -> None:
+    log = kb.worker_log_path(tid)
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text(text, encoding="utf-8")
+
+
+def test_no_committed_env_crash_blocks_after_one_death_without_retry(kanban_home, monkeypatch):
+    """Control side: the same exit-1 crash WITHOUT the marker requeues ``ready``
+    and spends one failure (the ordinary 2-trip breaker semantics are untouched).
+    Marker side: the card parks ``blocked`` on this first eligible death —
+    below ``failure_limit`` and per-task ``max_retries`` — sticky against
+    ``recompute_ready``, with the repair remedy as the reason."""
+    import hermes_cli.kanban_db as _kb
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    monkeypatch.setattr(_kb, "_pid_alive", lambda _pid: False)
+    monkeypatch.setenv("HERMES_KANBAN_CRASH_GRACE_SECONDS", "0")
+
+    with kbc.connect() as conn:
+        host = _kb._claimer_id().split(":", 1)[0]
+        tid = kb.create_task(conn, title="env", assignee="a", max_retries=5)
+
+        # Control: plain nonzero crash -> ready, one failure counted (retry path).
+        kb.claim_task(conn, tid, claimer=f"{host}:w0")
+        conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (72000, tid))
+        conn.commit()
+        _kbd._record_worker_exit(72000, _exited_status(1))
+        _plant_worker_log(tid, "Traceback (most recent call last):\nboom\n")
+        kbd.detect_crashed_workers(conn)
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.status == "ready", "plain crash must keep the retry path"
+        assert task.consecutive_failures == 1
+
+        # Marker crash: blocked on this first eligible death, no second spawn.
+        kb.claim_task(conn, tid, claimer=f"{host}:w1")
+        conn.execute("UPDATE tasks SET worker_pid=? WHERE id=?", (72001, tid))
+        conn.commit()
+        _kbd._record_worker_exit(72001, _exited_status(1))
+        _plant_worker_log(tid, NO_COMMITTED_ENV_LINE + "\n")
+        crashed = kbd.detect_crashed_workers(conn)
+        assert tid in crashed
+        assert tid in getattr(_kbd.detect_crashed_workers, "_last_auto_blocked", [])
+
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.status == "blocked"
+        assert "deterministic environment error" in (task.last_failure_error or "")
+        assert "hermes pm repair" in (task.last_failure_error or "")
+        assert json.loads(conn.execute(
+            "SELECT payload FROM task_events WHERE task_id=? AND kind='gave_up'", (tid,),
+        ).fetchone()["payload"])["deterministic_env"] is True
+
+        # Sticky: a blind respawn loop must not resume it.
+        kb.recompute_ready(conn)
+        assert kb.get_task(conn, tid).status == "blocked"
+
+
+def _fake_hermes_checkout(root: Path) -> Path:
+    (root / "hermes_cli").mkdir(parents=True)
+    (root / "hermes_cli" / "__init__.py").touch()
+    (root / "pm").mkdir()
+    (root / "pm" / "environments.py").touch()
+    return root
+
+
+def test_spawn_refused_for_workspace_in_uncommitted_checkout(
+    kanban_home, monkeypatch, all_assignees_spawnable, tmp_path,
+):
+    """A resolved workspace inside a hermes-agent checkout with no committed
+    dependency environment spawns nothing: the card parks ``blocked``
+    (needs_input) with the repair remedy — the worker CLI would boot on that
+    checkout and die deterministically. Committing an environment for the same
+    checkout un-blocks the spawn."""
+    from pm.environments import install_state_dir
+
+    spawned = []
+
+    def spawn_never(task, workspace, board=None):
+        spawned.append(task.id)
+
+    checkout = _fake_hermes_checkout(tmp_path / "ha-worktree")
+
+    with kbc.connect() as conn:
+        tid = kb.create_task(conn, title="in checkout", assignee="a",
+                             workspace_kind="dir", workspace_path=str(checkout))
+        res = kbd.dispatch_once(conn, spawn_fn=spawn_never, failure_limit=2)
+        assert spawned == [], "no worker may be spawned into an uncommitted checkout"
+        assert tid in res.auto_blocked
+        task = kb.get_task(conn, tid)
+        assert task is not None
+        assert task.status == "blocked"
+        assert task.block_kind == "needs_input"
+        assert "hermes pm repair" in (task.last_failure_error or "")
+        assert task.consecutive_failures == 0  # refused up front: no budget spent
+
+        # Same checkout WITH a committed environment spawns normally.
+        env = install_state_dir(checkout) / "environments" / "gen-1"
+        env.mkdir(parents=True)
+        (env / "pyvenv.cfg").touch()
+        install_state_dir(checkout).joinpath("facts.json").write_text(
+            json.dumps({"schema": 1, "packages": {"venv": {"environment": str(env)}}}),
+            encoding="utf-8",
+        )
+        assert kb.unblock_task(conn, tid)
+        res2 = kbd.dispatch_once(conn, spawn_fn=spawn_never, failure_limit=2)
+        assert spawned == [tid]
+        task2 = kb.get_task(conn, tid)
+        assert task2 is not None
+        assert (res2.spawned[0][0], task2.status) == (tid, "running")
+
+
 
 
 def test_respawn_guard_defers_rate_limited_within_cooldown(

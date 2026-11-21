@@ -48,6 +48,12 @@ KANBAN_TERMINAL_TIMEOUT_GRACE_SECONDS = 30
 # (two default dispatch ticks).
 TERMINAL_WORKER_REAP_GRACE_SECONDS = 120
 
+# pm/environments.NoCommittedEnvironment, as it reaches the dispatcher through
+# the worker log (hermes_bootstrap prints it with the `hermes pm repair`
+# remedy and exits 1): deterministic — no retry fixes it, only a repair does.
+NO_COMMITTED_ENV_MARKER = "no dependency environment is committed"
+
+
 # ---------------------------------------------------------------------------
 # Respawn guard constants
 # ---------------------------------------------------------------------------
@@ -1050,6 +1056,10 @@ class _DeadWorker:
     terminal_provider: bool = False
     """``KANBAN_TERMINAL_PROVIDER_EXIT_CODE``: the provider rejected the worker's
     credential/model — trips the breaker on this first occurrence."""
+    deterministic_env: bool = False
+    """Worker output matched ``NO_COMMITTED_ENV_MARKER``: the boot died on
+    ``NoCommittedEnvironment`` — deterministic, only ``hermes pm repair`` fixes
+    it, so ``_account_crashes`` trips the breaker on this first occurrence."""
 
     @property
     def run_outcome(self) -> str:
@@ -1074,6 +1084,14 @@ def _classify_dead_worker(
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
+            if NO_COMMITTED_ENV_MARKER in worker_output:
+                dead.deterministic_env = True
+                dead.error_text += (
+                    " — deterministic environment error: the worker's checkout has no "
+                    "committed dependency environment; run `hermes pm repair` in it. "
+                    "A retry cannot fix this."
+                )
+                dead.event_payload["deterministic_env"] = True
     return dead
 
 
@@ -1299,6 +1317,20 @@ def _account_crashes(conn: sqlite3.Connection, crash_details: list) -> list[str]
                 release_claim=False,
                 end_run=False,
                 event_payload_extra={"pid": pid, "claimer": claimer, "terminal_provider": True},
+            )
+        elif dead.deterministic_env:
+            # NoCommittedEnvironment is deterministic (pm/environments: "no
+            # retry fixes it"): every respawn boots the same checkout and dies
+            # the same way before any work runs, so force-trip now with the
+            # repair remedy instead of spending the budget on identical crashes.
+            tripped = _record_task_failure(
+                conn, tid,
+                error=error_text,
+                outcome="crashed",
+                force_trip=True,
+                release_claim=False,
+                end_run=False,
+                event_payload_extra={"pid": pid, "claimer": claimer, "deterministic_env": True},
             )
         else:
             is_systemic = fp_counts.get(_error_fingerprint(error_text), 0) >= 3
@@ -2049,6 +2081,55 @@ def _call_spawn_fn(spawn_fn, task: Task, workspace: str, board: Optional[str]) -
         return spawn_fn(task, workspace)
 
 
+def _workspace_env_block_reason(assignee: Optional[str], workspace: str) -> Optional[str]:
+    """Pre-spawn guard for the deterministic no-committed-environment crash.
+
+    A worker boots with ``cwd=workspace``; ``python -m`` puts the cwd first on
+    ``sys.path``, so a workspace inside a hermes-agent source checkout binds
+    ``hermes_cli``/``hermes_bootstrap`` to THAT checkout, and its store-Python
+    boot dies on ``NoCommittedEnvironment`` before any work runs. Only
+    ``hermes pm repair`` in the checkout fixes it, so the spawn is refused up
+    front and the card is parked for an operator instead of burning retries;
+    the crash-path classifier (``_classify_dead_worker``) still catches any
+    probe miss after one death. Read-only: ``committed_venv`` never creates
+    user state, and the probe runs under the assignee's home — the same view
+    the worker's ``-p`` boot will use.
+    """
+    try:
+        path = Path(workspace).resolve()
+    except OSError:
+        return None
+    for root in (path, *path.parents):
+        if not ((root / "hermes_cli" / "__init__.py").is_file()
+                and (root / "pm" / "environments.py").is_file()):
+            continue
+        from pm.environments import committed_venv
+
+        profile_home = None
+        if assignee:
+            try:
+                from hermes_cli.profiles import normalize_profile_name, resolve_profile_env
+                profile_home = resolve_profile_env(normalize_profile_name(assignee))
+            except Exception:
+                profile_home = None
+        try:
+            with (_worker_profile_scope(profile_home) if profile_home
+                  else contextlib.nullcontext()):
+                has_env = committed_venv(root) is not None
+        except Exception:
+            return None  # unreadable state: let the spawn try; the classifier guards
+        if has_env:
+            return None
+        return (
+            f"deterministic environment error: workspace {path} sits inside the hermes-agent "
+            f"checkout {root}, which has no committed dependency environment — the worker CLI "
+            "would boot on that checkout and die on 'no dependency environment is committed'. "
+            f"Run `hermes pm repair` in {root} (or move the card's workspace out of the "
+            "checkout), then unblock; a retry cannot fix this."
+        )
+    return None
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2147,6 +2228,21 @@ def _dispatch_lane_task(
         # Force-load sdlc-review; the kanban lifecycle is already in every
         # worker's system prompt via KANBAN_GUIDANCE.
         claimed.skills = list(dict.fromkeys([*(claimed.skills or []), "sdlc-review"]))
+    env_block_reason = _workspace_env_block_reason(assignee, str(workspace))
+    if env_block_reason is not None:
+        # Deterministic no-committed-env workspace: refuse the spawn rather than
+        # burn a retry on a boot that cannot succeed (needs_input — the operator
+        # repairs the checkout or moves the workspace, then unblocks).
+        _kb.block_task(conn, claimed.id, reason=env_block_reason, kind="needs_input")
+        # Surface the diagnosis on the same column the retry/breaker paths use,
+        # so ``show``/``tail`` name the remedy without digging through events.
+        with _kb.write_txn(conn):
+            conn.execute(
+                "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+                (env_block_reason[:500], claimed.id),
+            )
+        result.auto_blocked.append(claimed.id)
+        return False
     try:
         pid = _call_spawn_fn(spawn_fn if spawn_fn is not None else _default_spawn, claimed, str(workspace), board)
         if pid:
