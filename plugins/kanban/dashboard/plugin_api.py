@@ -680,6 +680,9 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
             vals.append(payload.body)
         vals.append(task_id)
         conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", vals)
+        if payload.body is not None:
+            from hermes_cli.kanban_dependency_contract.validation import validate_task_edges
+            validate_task_edges(conn, task_id)
         conn.execute(
             "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', NULL, ?)",
             (task_id, int(time.time())))
@@ -691,6 +694,11 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
 def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Query(None)):
     with _board_conn(board) as (board, conn):
         _require_task(conn, task_id)
+        if payload.body is not None:
+            from hermes_cli.kanban_dependency_contract.validation import validate_task_edges
+            # Refuse a known-invalid body before other PATCH phases commit side effects.
+            with _value_error_400():
+                validate_task_edges(conn, task_id, body_override=payload.body)
         # For a combined assignee+review patch, request_review must capture the
         # current implementer before the task is routed to the reviewer.
         review_assignee_deferred = payload.status == "review" and payload.assignee is not None
@@ -707,7 +715,8 @@ def update_task(task_id: str, payload: UpdateTaskBody, board: Optional[str] = Qu
         if payload.priority is not None:
             _set_priority(conn, task_id, payload.priority, board)
         if payload.title is not None or payload.body is not None:
-            _patch_title_body(conn, task_id, payload, board)
+            with _value_error_400():
+                _patch_title_body(conn, task_id, payload, board)
         updated = kanban_db.get_task(conn, task_id)
         return {"task": _task_dict(
             updated, current_run_started_at=kanban_db.current_run_started_ats(conn, [task_id]).get(task_id)

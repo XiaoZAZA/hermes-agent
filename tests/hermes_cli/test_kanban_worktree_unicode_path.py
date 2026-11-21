@@ -58,6 +58,8 @@ def test_nfc_workspace_path_resolves_against_nfd_repo_root(tmp_path):
     repo = tmp_path / _nfd("repo-Persönlich")
     repo.mkdir()
     assert _git(repo.parent, "init", "-b", "main", str(repo)).returncode == 0
+    assert _git(repo, "config", "user.name", "Kanban Test").returncode == 0
+    assert _git(repo, "config", "user.email", "kanban-test@example.invalid").returncode == 0
     (repo / "README.md").write_text("x\n", encoding="utf-8")
     assert _git(repo, "add", "README.md").returncode == 0
     assert _git(repo, "commit", "-m", "init").returncode == 0
@@ -87,6 +89,8 @@ def test_repo_root_treated_as_repo_root_in_other_unicode_form(tmp_path):
     repo = tmp_path / _nfd("root-Persönlich")
     repo.mkdir()
     assert _git(repo.parent, "init", "-b", "main", str(repo)).returncode == 0
+    assert _git(repo, "config", "user.name", "Kanban Test").returncode == 0
+    assert _git(repo, "config", "user.email", "kanban-test@example.invalid").returncode == 0
     (repo / "README.md").write_text("x\n", encoding="utf-8")
     assert _git(repo, "add", "README.md").returncode == 0
     assert _git(repo, "commit", "-m", "init").returncode == 0

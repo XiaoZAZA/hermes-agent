@@ -228,6 +228,8 @@ _SPECS = [
         _TENANT,
         _PRIORITY,
         _arg("--created-by", help="Creator/anchor profile"),
+        _arg("--project", metavar="PROJECT_ID", help="Registered project ID for the entire swarm"),
+        _arg("--workflow", help="Delivery workflow for the entire swarm"),
         _arg("--idempotency-key", help="Dedup key for the root card"),
         _json_flag(help="Emit JSON output"),
     ], help="Create a Kanban Swarm v1 graph (parallel workers → verifier → synthesizer)"),
@@ -257,6 +259,11 @@ _SPECS = [
              help="Provider the model belongs to (worker is spawned with "
                   "--provider <name>). Cleared together with the model."),
     ], help="Set or clear a task's model/provider override (takes effect on the next dispatch)"),
+    _cmd("set-project", [
+        _TASK_ID,
+        _arg("--project", required=True, metavar="PROJECT_ID",
+             help="Registered project id to claim the card for; pass '' to clear the link"),
+    ], help="Claim a not-yet-running card for a registered project"),
     _cmd("reclaim", [_TASK_ID, _RECLAIM_REASON], help="Release an active worker claim on a running task"),
     _cmd("reassign", [
         _TASK_ID,

@@ -22,6 +22,7 @@ import time
 from typing import Any, Iterable, Optional
 
 from hermes_cli import kanban_db as kb
+from hermes_cli.kanban_dependency_contract.validation import enabled, read_contract
 
 BLACKBOARD_PREFIX = "[swarm:blackboard] "
 
@@ -119,17 +120,23 @@ def create_swarm(
     workspace_path: Optional[str] = None,
     priority: int = 0,
     idempotency_key: Optional[str] = None,
+    project_id: Optional[str] = None,
+    workflow: Optional[str] = None,
 ) -> SwarmCreated:
     """Atomically create a durable, immediately dispatchable Kanban swarm."""
     activation_summary = "Swarm topology planned; root remains the shared blackboard."
     activated = False
     with kb.write_txn(conn):
+        if project_id is not None or workflow is not None or enabled(conn):
+            project_id = _require_text(project_id, "registered project ID")
+            workflow = _require_text(workflow, "workflow")
         created = _create_swarm_uncommitted(
             conn, goal=goal, workers=workers, verifier_assignee=verifier_assignee,
             synthesizer_assignee=synthesizer_assignee, root_title=root_title,
             verifier_title=verifier_title, synthesizer_title=synthesizer_title, tenant=tenant,
             created_by=created_by, workspace_kind=workspace_kind, workspace_path=workspace_path,
             priority=priority, idempotency_key=idempotency_key,
+            project_id=project_id, workflow=workflow,
         )
         root = kb.get_task(conn, created.root_id)
         if root is not None and root.status == "blocked":
@@ -167,6 +174,7 @@ def _create_swarm_uncommitted(
     verifier_assignee: str, synthesizer_assignee: str, root_title: Optional[str],
     verifier_title: str, synthesizer_title: str, tenant: Optional[str], created_by: str,
     workspace_kind: Optional[str], workspace_path: Optional[str], priority: int, idempotency_key: Optional[str],
+    project_id: Optional[str], workflow: Optional[str],
 ) -> SwarmCreated:
     """Create the swarm graph inside the caller's transaction: planning root
     (``blocked`` until the caller activates it), parallel workers, a verifier
@@ -181,22 +189,40 @@ def _create_swarm_uncommitted(
         _require_text(spec.profile, f"workers[{i}].profile")
         _require_text(spec.title, f"workers[{i}].title")
 
+    def scoped_body(description, parents=(), *, artifact="", use=""):
+        if not project_id:
+            return description
+        contract = dict(project_id=project_id, workflow=workflow, parents=[
+            dict(task_id=parent, artifact=artifact, use=use) for parent in parents
+        ])
+        return description + "\n\n```fleet-dependencies\n" + json.dumps(contract) + "\n```"
+
+    root_body = scoped_body(
+        "Kanban Swarm v1 planning/root card. This card is completed "
+        "immediately so parallel workers can start while it remains the "
+        f"shared blackboard and audit anchor.\n\nGoal:\n{goal}"
+    )
     common = dict(
         created_by=created_by, tenant=tenant,
-        workspace_kind=workspace_kind, workspace_path=workspace_path,
+        workspace_kind=workspace_kind, workspace_path=workspace_path, project_id=project_id,
     )
     root = kb.create_task(
         conn,
         title=root_title or f"Swarm: {goal.splitlines()[0][:80]}",
-        body="Kanban Swarm v1 planning/root card. This card is completed "
-             "immediately so parallel workers can start while it remains the "
-             f"shared blackboard and audit anchor.\n\nGoal:\n{goal}",
+        body=root_body,
         assignee=created_by,
         priority=priority,
         idempotency_key=idempotency_key,
         initial_status="blocked",
         **common,
     )
+
+    root_task = kb.get_task(conn, root)
+    if project_id:
+        if root_task is None or root_task.project_id != project_id:
+            raise ValueError("swarm requires the registered project ID, not its slug")
+        if read_contract(root_task.body).get("workflow") != workflow:
+            raise ValueError("swarm idempotency key belongs to another workflow")
 
     # Idempotency may return an existing root: recover its topology from the
     # blackboard instead of duplicating the graph.
@@ -206,14 +232,23 @@ def _create_swarm_uncommitted(
         verifier_id = existing.get("verifier_id")
         synthesizer_id = existing.get("synthesizer_id")
         if worker_ids and verifier_id and synthesizer_id:
+            if project_id:
+                for task_id in (*worker_ids, verifier_id, synthesizer_id):
+                    member = kb.get_task(conn, task_id)
+                    if (member is None or member.project_id != project_id
+                            or read_contract(member.body).get("workflow") != workflow):
+                        raise ValueError("stored swarm member is outside the requested project and workflow")
             return SwarmCreated(root, worker_ids, str(verifier_id), str(synthesizer_id))
+    if project_id and (root_task.status != "blocked" or root_task.body != root_body):
+        raise ValueError("swarm idempotency key belongs to an existing task without this topology")
 
     context_suffix = _swarm_context(root, goal)
     worker_ids = [
         kb.create_task(
             conn,
             title=spec.title,
-            body=(spec.body or "") + context_suffix,
+            body=scoped_body((spec.body or "") + context_suffix, [root],
+                             artifact="swarm planning and blackboard reference", use="execute the scoped worker plan"),
             assignee=spec.profile,
             parents=[root],
             priority=spec.priority or priority,
@@ -226,11 +261,11 @@ def _create_swarm_uncommitted(
     verifier = kb.create_task(
         conn,
         title=verifier_title,
-        body=(
+        body=scoped_body(
             "Review every worker handoff and blackboard update. Gate the swarm: "
             "complete only with metadata {\"gate\": \"pass\"} when evidence is "
             "sufficient; otherwise block with exact missing work."
-            + context_suffix
+            + context_suffix, worker_ids, artifact="worker completion handoff", use="verify each worker output"
         ),
         assignee=verifier_assignee,
         parents=worker_ids,
@@ -241,10 +276,10 @@ def _create_swarm_uncommitted(
     synthesizer = kb.create_task(
         conn,
         title=synthesizer_title,
-        body=(
+        body=scoped_body(
             "Synthesize the verified worker outputs into the final deliverable. "
             "Do not start until the verifier has passed the gate."
-            + context_suffix
+            + context_suffix, [verifier], artifact="verifier gate and reviewed outputs", use="synthesize verified outputs"
         ),
         assignee=synthesizer_assignee,
         parents=[verifier],

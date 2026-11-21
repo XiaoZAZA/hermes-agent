@@ -438,10 +438,11 @@ KANBAN_CREATE_SCHEMA = _schema(
                 "Relative paths are rejected at dispatch."
         )),
         "project": _prop("string", (
-                "Optional project id or slug to link the task to. When "
-                "set, the task becomes a git worktree under the project's "
-                "primary repo with a deterministic branch (project slug + "
-                "task id), instead of a random branch."
+                "Registered project ID or slug. Supply it for known project work, "
+                "including when using a shared directory. An explicit "
+                "workspace_kind='dir' keeps the supplied absolute workspace_path. "
+                "With a primary repository, the default scratch workspace becomes "
+                "a per-task git worktree with a deterministic branch."
         )),
         "triage": _prop("boolean", (
                 "If true, task lands in 'triage' instead of 'todo' "

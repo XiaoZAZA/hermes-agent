@@ -17,6 +17,7 @@ up with ``assignee=None``.
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 from dataclasses import dataclass
@@ -271,7 +272,9 @@ def _clean_children(task_id: str, raw_tasks: list, routing: _Routing) -> tuple[l
     return children, ""
 
 
-def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) -> DecomposeOutcome:
+def _apply_fanout(
+    task_id: str, parsed: dict, routing: _Routing, author: str, *, expected_spec: tuple | None = None,
+) -> DecomposeOutcome:
     raw_tasks = parsed.get("tasks") or []
     if not isinstance(raw_tasks, list) or not raw_tasks:
         return DecomposeOutcome(task_id, False, "decomposer returned fanout=true with empty tasks list")
@@ -286,7 +289,7 @@ def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) ->
                 root_assignee=routing.orchestrator,
                 children=children,
                 author=author,
-                auto_promote=routing.auto_promote,
+                auto_promote=routing.auto_promote, expected_spec=expected_spec,
             )
     except ValueError as exc:
         return DecomposeOutcome(task_id, False, f"DB rejected graph: {exc}")
@@ -294,10 +297,33 @@ def _apply_fanout(task_id: str, parsed: dict, routing: _Routing, author: str) ->
         logger.exception("decompose: DB error on task %s", task_id)
         return DecomposeOutcome(task_id, False, f"DB error: {type(exc).__name__}")
     if child_ids is None:
-        return DecomposeOutcome(task_id, False, "task already decomposed or moved out of triage")
+        return DecomposeOutcome(task_id, False, "task edited, already decomposed, or moved out of triage")
     return DecomposeOutcome(
         task_id, True, f"decomposed into {len(child_ids)} children", fanout=True, child_ids=child_ids,
     )
+
+
+def _keep_single(task: kb.Task, routing: _Routing, author: str, reason: str) -> DecomposeOutcome:
+    """Keep the original scope and send an unassigned card to the orchestrator."""
+    with kbc.connect_closing() as conn:
+        ok = kb.specify_triage_task(
+            conn, task.id, fallback_assignee=routing.orchestrator, author=author,
+            decomposition_note=reason, expected_spec=(task.title, task.body, task.project_id),
+        )
+    if not ok:
+        return DecomposeOutcome(task.id, False, "task edited or moved out of triage before promotion")
+    return DecomposeOutcome(task.id, True, reason)
+
+
+_CONTRACT_RULES = """
+For fanout=true, follow the declared plan from the task input. Use each child
+index once in the given order. Each child must produce the declared artifact.
+For each real sibling dependency, include one fenced fleet-dependencies JSON
+object in the consuming child's body, with the exact project_id and workflow
+from the plan. Its parents list must match the top-level parents indices,
+specifying task_id as @child:<index>, the declared artifact, and the actual use.
+If the declared plan cannot be followed, return fanout=false.
+"""
 
 
 def decompose_task(
@@ -314,13 +340,34 @@ def decompose_task(
         return DecomposeOutcome(task_id, False, reason)
 
     routing = _load_routing(root_assignee=task.assignee)
+    audit_author = author or _profile_author()
+    from hermes_cli.kanban_dependency_contract.validation import decomposition_plan, enabled, registered_project_ids
+
+    system = _SYSTEM_PROMPT
+    with kbc.connect_closing() as conn:
+        required = enabled(conn)
+        registered = registered_project_ids(conn) if required else set()
+    plan = ""
+    if required:
+        try:
+            contract, outputs = decomposition_plan(task.project_id, task.body)
+            if task.project_id not in registered:
+                raise ValueError("decomposition project must be registered")
+        except ValueError as exc:
+            return _keep_single(task, routing, audit_author, str(exc))
+        system += _CONTRACT_RULES
+        plan = "\nDeclared plan: " + json.dumps({
+            "project_id": contract["project_id"], "workflow": contract["workflow"],
+            "outputs": [outputs[idx] for idx in sorted(outputs)],
+        }, ensure_ascii=False)
+
     raw, reason = _call_aux(
-        "decompose", task_id, aux_task="kanban_decomposer", system=_SYSTEM_PROMPT,
+        "decompose", task_id, aux_task="kanban_decomposer", system=system,
         user=_USER_TEMPLATE.format(
             **_task_prompt_fields(task),
             roster=_format_roster(routing.roster),
             default_assignee=routing.default_assignee,
-        ),
+        ) + plan,
         max_tokens=4000, timeout=timeout or 180, log=logger,
     )
     if raw is None:
@@ -328,12 +375,22 @@ def decompose_task(
 
     parsed = _extract_json_blob(raw, _FENCE_RE)
     if parsed is None:
+        if required:
+            return _keep_single(task, routing, audit_author, "decomposer returned malformed JSON")
         return DecomposeOutcome(task_id, False, "LLM returned malformed JSON")
-
-    audit_author = author or _profile_author()
+    if required and not parsed.get("fanout"):
+        return _keep_single(task, routing, audit_author, "decomposer kept the declared task as one card")
     if not parsed.get("fanout"):
         return _apply_single(task, parsed, routing, audit_author)
-    return _apply_fanout(task_id, parsed, routing, audit_author)
+    outcome = _apply_fanout(
+        task_id, parsed, routing, audit_author,
+        expected_spec=(task.title, task.body, task.project_id) if required else None,
+    )
+    if required and not outcome.ok and outcome.reason.startswith(
+        ("DB rejected graph:", "decomposer returned ", "tasks[")
+    ):
+        return _keep_single(task, routing, audit_author, outcome.reason)
+    return outcome
 
 
 def list_triage_ids(*, tenant: Optional[str] = None) -> list[str]:

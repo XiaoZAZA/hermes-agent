@@ -880,6 +880,7 @@ CREATE TABLE IF NOT EXISTS tasks (
 CREATE TABLE IF NOT EXISTS task_links (
     parent_id  TEXT NOT NULL,
     child_id   TEXT NOT NULL,
+    contract_required INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (parent_id, child_id)
 );
 
@@ -1028,6 +1029,29 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     return normalize_profile_name(assignee)
 
 
+def _registered_directory_project(conn: sqlite3.Connection, workspace_path: Optional[str]) -> Optional[str]:
+    """Bind an explicit directory only when it equals one active project root of this writer."""
+    if not workspace_path or not Path(workspace_path).is_absolute():
+        return None
+    from hermes_cli import projects_db
+    from hermes_cli.kanban_dependency_contract.validation import enabled
+
+    registry = projects_db.projects_db_path()
+    if not registry.is_file() or not enabled(conn):
+        return None
+    try:
+        directory = Path(workspace_path).resolve(strict=True)
+        if not directory.is_dir():
+            return None
+        with contextlib.closing(sqlite3.connect(registry.resolve().as_uri() + "?mode=ro", uri=True)) as projects:
+            paths = projects.execute("SELECT id, primary_path FROM projects WHERE archived=0 AND primary_path IS NOT NULL").fetchall()
+        matches = [project_id for project_id, path in paths
+                   if Path(path).is_absolute() and Path(path).resolve() == directory]
+    except (OSError, RuntimeError, sqlite3.Error, ValueError):
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
 def _resolve_project_link(
     conn: sqlite3.Connection, project_id: Optional[str], project_source_task_id: Optional[str],
     workspace_kind: str, workspace_path: Optional[str],
@@ -1055,11 +1079,16 @@ def _resolve_project_link(
         project_obj, project_repo = _project_from_source_task(
             conn, _pdb, project_id, str(project_source_task_id),
         )
-        if project_obj is not None and workspace_kind == "scratch":
-            workspace_kind = "worktree"
+        if project_obj is not None:
+            from hermes_cli.kanban_dependency_contract.validation import enabled, registered_project_ids
+            if enabled(conn) and project_id not in registered_project_ids(conn):
+                raise ValueError("source task project is no longer registered")
+            if workspace_kind == "scratch":
+                workspace_kind = "worktree"
     if project_obj is None:
-        # Unresolvable id/slug: drop the link (never a dangling reference,
-        # never a crash) and create an ordinary scratch task.
+        from hermes_cli.kanban_dependency_contract.validation import enabled
+        if enabled(conn):
+            raise ValueError("project is not registered for this task writer")
         return None, None, None, workspace_kind
     # Canonicalise (a slug may have been passed) and anchor the worktree
     # under the project's primary repo.
@@ -1216,22 +1245,32 @@ def create_task(
     if branch_name and workspace_kind != "worktree":
         raise ValueError("branch_name is only valid for worktree workspaces")
 
+    if project_id is None and workspace_kind == "dir":
+        project_id = _registered_directory_project(conn, workspace_path)
     project_id, project_obj, project_repo, workspace_kind = _resolve_project_link(
         conn, project_id, project_source_task_id, workspace_kind, workspace_path
     )
     parents = tuple(p for p in parents if p)
+    source = get_task(conn, project_source_task_id) if project_source_task_id else None
+    if source is not None and source.status == "running":
+        raise ValueError(
+            "source task is still running: a continuation must not start a second executor"
+        )
+    if project_id and not triage:
+        # One validator for every write entry: a confirmed project task states its
+        # workflow and parents in the single fleet-dependencies contract, and the
+        # rejection happens before the first row is written. A triage card is
+        # pre-scope: prepare_decomposition validates it when the fan-out happens.
+        from hermes_cli.kanban_dependency_contract.validation import (
+            registered_project_ids, task_workflow, validate_scope_contract,
+        )
+        scope = validate_scope_contract(conn, task_project_id=project_id, task_body=body or '',
+                                       parent_ids=parents,
+                                       writer_profile_ids=registered_project_ids(conn))
+        inherited = task_workflow(source.body, project_id) if project_source_task_id and source else None
+        if scope and inherited and scope["workflow"] != inherited:
+            raise ValueError("continuation must keep the workflow of the confirmed source task")
     skills_list = _normalize_task_skills(skills)
-
-    # Idempotency check BEFORE the write txn (no lock held); a concurrent-create
-    # race may insert twice, the next lookup stabilises on the newest.
-    if idempotency_key:
-        row = conn.execute(
-            "SELECT id FROM tasks WHERE idempotency_key = ? "
-            "AND status != 'archived' "
-            "ORDER BY created_at DESC LIMIT 1", (idempotency_key,),
-        ).fetchone()
-        if row:
-            return row["id"]
 
     now = int(time.time())
 
@@ -1249,6 +1288,20 @@ def create_task(
             # allow_nested: graph builders compose create_task under one outer
             # commit so the dispatcher never sees a half-built graph.
             with write_txn(conn, allow_nested=True):
+                if idempotency_key:
+                    row = conn.execute(
+                        "SELECT id, project_id, body FROM tasks WHERE idempotency_key = ? "
+                        "AND status != 'archived' ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if row:
+                        from hermes_cli.kanban_dependency_contract.validation import enabled, task_workflow
+                        same_project = row["project_id"] == project_id
+                        if not same_project or task_workflow(row["body"], project_id) != task_workflow(body, project_id):
+                            if enabled(conn):
+                                scope = "workflow" if same_project else "project scope"
+                                raise ValueError(f"idempotency key belongs to a task in another {scope}")
+                        return row["id"]
                 task_status, tenant = initial_task_state(conn, parents, initial_status, triage, tenant)
                 # Project worktree: fresh dir under the repo + deterministic
                 # branch, instead of the random ``wt/<id>`` worker fallback.
@@ -1344,9 +1397,11 @@ def _project_branch_name(project_obj: Any, task_id: str, title: Optional[str]) -
 
 
 def _link(conn: sqlite3.Connection, parent_id: str, child_id: str) -> None:
+    from hermes_cli.kanban_dependency_contract.validation import validate_edge
+    required = validate_edge(conn, parent_id, child_id)
     conn.execute(
-        "INSERT OR IGNORE INTO task_links (parent_id, child_id) VALUES (?, ?)",
-        (parent_id, child_id),
+        "INSERT OR IGNORE INTO task_links (parent_id, child_id, contract_required) VALUES (?, ?, ?)",
+        (parent_id, child_id, int(required)),
     )
 
 
@@ -1517,6 +1572,60 @@ def _set_task_override(
     return True
 
 
+def _registered_project_id(project_id: Optional[str]) -> Optional[str]:
+    """Canonical id of a project registered for THIS profile; ``None``/``''`` = no project.
+
+    Same registry as ``_registered_directory_project`` (the per-profile
+    projects.db), minus the path guess: a guess-free ``--project`` argument
+    must name an existing, unarchived project or fail.
+    """
+    project_id = (str(project_id).strip() or None) if project_id is not None else None
+    if not project_id:
+        return None
+    from hermes_cli import projects_db
+
+    with projects_db.connect_closing() as registry:
+        project = projects_db.get_project(registry, project_id)
+    if project is None or project.archived:
+        raise ValueError(f"project {project_id!r} is not registered or is archived")
+    return project.id
+
+
+def set_task_project(conn: sqlite3.Connection, task_id: str, project_id: Optional[str] = None) -> bool:
+    """Re-point a card at a registered project (``''``/``None`` clears the link).
+
+    Refused while ``running``: the live owner already works in the old
+    project's workspace. Idempotent: an unchanged value records no event.
+    """
+    from hermes_cli.kanban_dependency_contract.validation import (
+        enabled, task_workflow, validate_task_edges,
+    )
+
+    target = _registered_project_id(project_id)
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT status, project_id, body FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if row is None:
+            return False
+        if row["status"] == "running":
+            raise RuntimeError(
+                f"cannot set project on running task {task_id}: reclaim it first"
+            )
+        if row["project_id"] == target:
+            return True
+        conn.execute("UPDATE tasks SET project_id = ? WHERE id = ?", (target, task_id))
+        validate_task_edges(conn, task_id)
+        if enabled(conn) and task_workflow(row["body"], row["project_id"]):
+            raise ValueError("cannot change project while task has an existing workflow contract")
+        _append_event(conn, task_id, "project_set", {
+            "before": row["project_id"], "after": target,
+            "reason": "hermes kanban set-project", "source": "cli",
+        })
+    notify_task_updated(conn, task_id, ("project_id",))
+    return True
+
+
 def set_reasoning_effort(conn: sqlite3.Connection, task_id: str, effort: Optional[str]) -> bool:
     """Set (empty clears; ``"none"`` pins thinking OFF) the per-task reasoning
     effort. Independent of the model override so clearing one never resets the
@@ -1588,24 +1697,6 @@ def link_tasks(
         )
         _inherit_notify_subs(conn, child_id, (parent_id,))
     return gated
-
-
-def _would_cycle(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
-    """True iff ``parent_id`` is already a descendant of ``child_id``."""
-    seen = set()
-    stack = [child_id]
-    while stack:
-        node = stack.pop()
-        if node == parent_id:
-            return True
-        if node in seen:
-            continue
-        seen.add(node)
-        rows = conn.execute(
-            "SELECT child_id FROM task_links WHERE parent_id = ?", (node,)
-        ).fetchall()
-        stack.extend(r["child_id"] for r in rows)
-    return False
 
 
 def unlink_tasks(conn: sqlite3.Connection, parent_id: str, child_id: str) -> bool:
@@ -3076,6 +3167,9 @@ def edit_task(
             f"UPDATE tasks SET {', '.join(assignments)} WHERE id = ?",
             (*params, task_id),
         )
+        if body is not None:
+            from hermes_cli.kanban_dependency_contract.validation import validate_task_edges
+            validate_task_edges(conn, task_id)
         if priority is not None:
             _append_event(conn, task_id, "reprioritized", {"priority": priority})
         if result is None:
@@ -3732,9 +3826,11 @@ def invalidate_descendants_for_parent_reopen(
 def specify_triage_task(
     conn: sqlite3.Connection, task_id: str, *, title: Optional[str] = None,
     body: Optional[str] = None, assignee: Optional[str] = None, author: Optional[str] = None,
+    fallback_assignee: Optional[str] = None, decomposition_note: Optional[str] = None,
+    expected_spec: tuple | None = None,
 ) -> bool:
     """Update title/body/assignee (when given) and move ``triage -> todo`` in one
-    txn; False when not in triage. Lands in ``todo`` (not ``ready``) so parent
+    txn; False when not in triage or the expected spec has changed. Lands in ``todo`` (not ``ready``) so parent
     gating still applies; the audit comment is written only when a field changed.
     """
     if title is not None and not title.strip():
@@ -3742,10 +3838,12 @@ def specify_triage_task(
     assignee = _canonical_assignee(assignee)
     with write_txn(conn):
         existing = conn.execute(
-            "SELECT title, body, assignee FROM tasks WHERE id = ? AND status = 'triage'",
+            "SELECT title, body, assignee, project_id FROM tasks WHERE id = ? AND status = 'triage'",
             (task_id,),
         ).fetchone()
         if existing is None:
+            return False
+        if expected_spec is not None and tuple(existing[key] for key in ("title", "body", "project_id")) != expected_spec:
             return False
         sets: list[str] = ["status = 'todo'"]
         params: list[Any] = []
@@ -3758,6 +3856,8 @@ def specify_triage_task(
             sets.append("body = ?")
             params.append(body)
             changed_fields.append("body")
+        if assignee is None and not existing["assignee"]:
+            assignee = _canonical_assignee(fallback_assignee)
         if assignee is not None and assignee != (existing["assignee"] or None):
             sets.append("assignee = ?")
             params.append(assignee)
@@ -3769,6 +3869,9 @@ def specify_triage_task(
         )
         if cur.rowcount != 1:
             return False
+        if "body" in changed_fields:
+            from hermes_cli.kanban_dependency_contract.validation import validate_task_edges
+            validate_task_edges(conn, task_id)
         if changed_fields and author and author.strip():
             # Not add_comment (own txn + 'commented' event); 'specified' below records it.
             _insert_comment(
@@ -3776,10 +3879,10 @@ def specify_triage_task(
                 "Specified — updated " + ", ".join(changed_fields) + " and promoted to todo.",
                 int(time.time()),
             )
-        _append_event(
-            conn, task_id, "specified",
-            {"changed_fields": changed_fields} if changed_fields else None,
-        )
+        payload = {"changed_fields": changed_fields} if changed_fields else {}
+        if decomposition_note is not None:
+            payload["decomposition_note"] = decomposition_note
+        _append_event(conn, task_id, "specified", payload or None)
     # Own IMMEDIATE txn (outside the one above): a parent-free specified task
     # flips to 'ready' now instead of idling until the next tick.
     recompute_ready(conn)
@@ -3911,8 +4014,10 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     _ctx_header(lines, task)
     _ctx_attachments(lines, list_attachments(conn, task_id))
     _ctx_prior_attempts(lines, conn, task_id, now)
-    _ctx_parent_results(lines, conn, task_id, now)
-    _ctx_role_history(lines, conn, task, now)
+    from hermes_cli.kanban_dependency_contract.validation import enabled, registered_project_ids
+    registered = registered_project_ids(conn) if enabled(conn) else None
+    _ctx_parent_results(lines, conn, task, now, registered=registered)
+    _ctx_role_history(lines, conn, task, now, registered=registered)
     _ctx_comments(lines, list_comments(conn, task_id), now)
     return "\n".join(lines).rstrip() + "\n"
 
@@ -4229,3 +4334,5 @@ from hermes_cli.kanban_db_dispatch import (
     _worker_survived_termination,
     _worker_terminal_timeout_env,
 )
+
+from hermes_cli.kanban_db_graph import _would_cycle

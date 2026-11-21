@@ -12,6 +12,7 @@ callback is logged and the auxiliary call proceeds untouched.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import time
 from typing import Any, Awaitable, Callable, Dict, Optional
@@ -260,14 +261,30 @@ async def arun_with_aux_hooks(
     kwargs: dict[str, Any], provider: str, model: str, api_mode: str,
 ) -> Any:
     """Async twin of :func:`run_with_aux_hooks`."""
-    hooks = start_aux_call_hooks(aux_task=aux_task, metadata=metadata, client=client, kwargs=kwargs,
-                           provider=provider, model=model, api_mode=api_mode, streaming=False)
+    # Observer dispatch can wait for slow callbacks; keep the owner's RPC loop free.
+    # to_thread carries the caller's profile/turn context into both hooks.
+    starting = asyncio.create_task(asyncio.to_thread(
+        start_aux_call_hooks, aux_task=aux_task, metadata=metadata, client=client, kwargs=kwargs,
+        provider=provider, model=model, api_mode=api_mode, streaming=False))
+    cancelled = None
+    while True:
+        try:
+            hooks = await asyncio.shield(starting)
+            break
+        except asyncio.CancelledError as exc:
+            if starting.cancelled():
+                raise
+            # A dispatched pre event needs its paired post even if the caller is cancelled.
+            cancelled = exc
+    if cancelled is not None:
+        await asyncio.to_thread(finish_aux_call_hooks, hooks, error=cancelled)
+        raise cancelled
     try:
         response = await call()
     except BaseException as exc:
-        finish_aux_call_hooks(hooks, error=exc)
+        await asyncio.to_thread(finish_aux_call_hooks, hooks, error=exc)
         raise
-    finish_aux_call_hooks(hooks, response=response)
+    await asyncio.to_thread(finish_aux_call_hooks, hooks, response=response)
     return response
 
 
