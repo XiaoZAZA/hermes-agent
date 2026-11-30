@@ -10,6 +10,8 @@ keeps listing every reason with the generic advice.
 from hermes_cli import kanban_db_dispatch as kbd
 from hermes_cli import kanban_ops as ops
 
+import gateway.kanban_watchers as gateway_watchers
+
 
 def test_lone_reconcile_gate_hold_names_the_release_commands():
     line = ops._stuck_warning_line(7, "needs_reconcile=5", now=1_700_000_000)
@@ -43,3 +45,27 @@ def test_hint_follows_describe_suppression_from_real_results():
     assert kbd.needs_reconcile_only_hint(held).startswith("2 crashed run(s) are held by the P0-D reconcile gate")
     assert kbd.needs_reconcile_only_hint("needs_reconcile=1, recent_success=3") is None
     assert kbd.needs_reconcile_only_hint("") is None
+
+
+# The in-gateway watcher (``_kanban_dispatcher_watcher``) does not go through
+# ``kanban_ops._stuck_warning_line`` — it builds its own warning — so ④'s fix missed it and
+# production kept logging "Check profile health" for a lone gate hold (owner verify4). The
+# advice is a module-level helper so this path can be asserted without driving the loop.
+GENERIC_GATEWAY_ADVICE = (
+    "Check profile health (venv, PATH, credentials) and `hermes kanban list --status ready`."
+)
+
+
+def test_gateway_watcher_lone_reconcile_gate_hold_names_the_release_commands():
+    advice = gateway_watchers._stuck_advice("needs_reconcile=17")
+
+    assert "17 crashed run(s) are held by the P0-D reconcile gate" in advice
+    assert "`hermes kanban claim` / `hermes kanban reclaim`" in advice
+    assert "not a profile health problem" in advice
+    assert "Check profile health" not in advice
+    assert "venv" not in advice and "credentials" not in advice
+
+
+def test_gateway_watcher_mixed_or_unknown_hold_keeps_the_generic_advice():
+    assert gateway_watchers._stuck_advice("needs_reconcile=2, rate_limited=1, skipped_locked=1") == GENERIC_GATEWAY_ADVICE
+    assert gateway_watchers._stuck_advice("") == GENERIC_GATEWAY_ADVICE
