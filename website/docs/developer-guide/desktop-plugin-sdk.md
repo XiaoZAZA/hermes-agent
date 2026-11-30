@@ -1395,6 +1395,8 @@ host.state.cwd              // ReadableAtom<string>
 host.state.gateway          // ReadableAtom<string>  socket state ('idle' | 'connecting' | 'open' | …)
 host.state.model            // ReadableAtom<string>
 host.state.profile          // ReadableAtom<string>
+host.state.sessionDotStateById // ReadableAtom<Readonly<Record<string, SessionDotState>>>  stored id → official per-session verdict
+                                // ('background'|'draft'|'idle'|'needs-input'|'stalled'|'unread'|'working'); missing key = no verdict (other profile / not listed), never 'idle'
 host.state.viewport         // ReadableAtom<{ width, height, narrow }>
 ```
 

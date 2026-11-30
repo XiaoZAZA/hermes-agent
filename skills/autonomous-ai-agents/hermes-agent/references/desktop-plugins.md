@@ -59,7 +59,9 @@ The ONLY import surface is `@hermes/plugin-sdk` (plus `react` /
 
 - `host.state.*` — readonly reactive atoms: `activeSessionId`, `busy`,
   `awaitingResponse`, `busyBySession`, `cwd`, `gateway` (socket state, not
-  turn-busy), `model`, `profile`, `viewport`, plus the tile-aware focused
+  turn-busy), `model`, `profile`, `sessionDotStateById` (stored id →
+  official per-session verdict; missing key = no verdict, never `idle`),
+  `viewport`, plus the tile-aware focused
   session atoms: `focusedSessionId` (runtime id — key for `session.*` RPC),
   `focusedStoredSessionId` (durable id — navigation / list matching),
   `focusedSessionProfile` (owner profile of the focused chat — prefer over
