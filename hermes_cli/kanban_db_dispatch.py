@@ -145,7 +145,11 @@ class DispatchResult:
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
-    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment)."""
+    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment),
+    ``"needs_reconcile"`` (prior run crashed/interrupted without reconcile)."""
+    needs_reconcile: list[str] = field(default_factory=list)
+    """Task ids skipped because their most recent closed run ended in
+    ``crashed``/``interrupted`` with no subsequent ``reconciled`` event."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -2131,6 +2135,41 @@ def _workspace_env_block_reason(assignee: Optional[str], workspace: str) -> Opti
     return None
 
 
+def _reconcile_gate_enabled() -> bool:
+    """Switch for P0-D redispatch reconcile gate (set HERMES_KANBAN_RECONCILE_GATE=0 to disable)."""
+    return os.environ.get("HERMES_KANBAN_RECONCILE_GATE", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _unreconciled_crashed_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """Return the latest closed run id if it ended in ``crashed``/``interrupted``
+    and no ``reconciled`` event exists after that run."""
+    last_run = conn.execute(
+        "SELECT id, status, outcome FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if last_run is None:
+        return None
+    if (last_run["outcome"] or "") not in ("crashed", "interrupted") and (
+        last_run["status"] or ""
+    ) not in ("crashed", "interrupted"):
+        return None
+    run_id = int(last_run["id"])
+    max_run_evt = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) AS mid FROM task_events WHERE task_id = ? AND run_id = ?",
+        (task_id, run_id),
+    ).fetchone()
+    after_evt_id = int(max_run_evt["mid"]) if max_run_evt else 0
+    reconciled = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'reconciled' "
+        "AND (run_id = ? OR id > ?) LIMIT 1",
+        (task_id, run_id, after_evt_id),
+    ).fetchone()
+    return None if reconciled is not None else run_id
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2193,6 +2232,26 @@ def _dispatch_lane_task(
             with _kb.write_txn(conn):
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
+    # P0-D redispatch gate: skip cards whose latest closed run was crashed/interrupted
+    # without a subsequent ``reconciled`` event, and mark ``needs_reconcile``.
+    if _reconcile_gate_enabled():
+        crashed_run_id = _unreconciled_crashed_run_id(conn, task_id)
+        if crashed_run_id is not None:
+            result.needs_reconcile.append(task_id)
+            result.respawn_guarded.append((task_id, "needs_reconcile"))
+            if not dry_run:
+                with _kb.write_txn(conn):
+                    already = conn.execute(
+                        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'needs_reconcile' "
+                        "AND run_id = ? LIMIT 1",
+                        (task_id, crashed_run_id),
+                    ).fetchone()
+                    if already is None:
+                        _kb._append_event(
+                            conn, task_id, "needs_reconcile",
+                            {"crashed_run_id": crashed_run_id}, run_id=crashed_run_id,
+                        )
+            return False
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent

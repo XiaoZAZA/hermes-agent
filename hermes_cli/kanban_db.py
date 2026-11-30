@@ -2218,6 +2218,60 @@ def _claim_and_open_run(
     return run_id
 
 
+def _claim_needs_input_gate_enabled() -> bool:
+    """Switch for P0-D claim gate (set HERMES_KANBAN_CLAIM_NEEDS_INPUT_GATE=0 to disable)."""
+    return os.environ.get("HERMES_KANBAN_CLAIM_NEEDS_INPUT_GATE", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _needs_input_triage_unreleased(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """Return the triage-entry event id if the latest triage entry was caused by
+    ``needs_input`` and has no subsequent explicit release event."""
+    rows = conn.execute(
+        "SELECT id, kind, payload FROM task_events WHERE task_id = ? "
+        "AND kind IN ('block_loop_detected', 'triaged', 'blocked', 'unblocked', 'triage_released', 'approved', 'reconciled', 'specified') "
+        "ORDER BY id DESC LIMIT 100",
+        (task_id,),
+    ).fetchall()
+    saw_release = False
+    for r in rows:
+        kind = r["kind"]
+        payload = _json_dict(r["payload"])
+        if kind in ("unblocked", "triage_released", "approved", "reconciled"):
+            saw_release = True
+            continue
+        if kind == "specified":
+            if payload.get("explicit_release") is True:
+                saw_release = True
+            continue
+        is_triage_entry = (
+            kind in ("block_loop_detected", "triaged")
+            or (kind == "blocked" and payload.get("status") == "triage")
+        )
+        if is_triage_entry:
+            is_needs_input = (
+                payload.get("kind") == "needs_input"
+                or payload.get("block_kind") == "needs_input"
+                or payload.get("reason") == "needs_input"
+            )
+            if is_needs_input and not saw_release:
+                return int(r["id"])
+            return None
+    return None
+
+
+def _run_has_admission(conn: sqlite3.Connection, task_id: str, run_id: Optional[int]) -> bool:
+    """True when ``run_id`` has an ``owner_admitted`` event on ``task_id``."""
+    if run_id is None:
+        return False
+    row = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND run_id = ? AND kind = 'owner_admitted' LIMIT 1",
+        (task_id, int(run_id)),
+    ).fetchone()
+    return row is not None
+
+
 def claim_task(
     conn: sqlite3.Connection, task_id: str, *, ttl_seconds: Optional[int] = None,
     claimer: Optional[str] = None, expect_assignee: Optional[str] = None,
@@ -2241,6 +2295,20 @@ def claim_task(
             )
             _append_event(conn, task_id, "claim_rejected", {"reason": "parents_not_done"})
             return None
+        # P0-D claim gate: block auto-claim when the latest triage entry was
+        # caused by needs_input and no explicit release event followed it.
+        if _claim_needs_input_gate_enabled():
+            triage_evt_id = _needs_input_triage_unreleased(conn, task_id)
+            if triage_evt_id is not None:
+                conn.execute(
+                    "UPDATE tasks SET status = 'triage' "
+                    "WHERE id = ? AND status = 'ready'", (task_id,),
+                )
+                _append_event(
+                    conn, task_id, "claim_rejected",
+                    {"reason": "needs_input_triage_unreleased", "triage_event_id": triage_evt_id},
+                )
+                return None
         # Close a leaked prior run so the CAS below doesn't strand it.
         _reclaim_dangling_run(
             conn, task_id, statuses=("ready",), now=now, note="invariant recovery on re-claim",
@@ -2692,6 +2760,7 @@ def complete_task(
     summary: Optional[str] = None, metadata: Optional[dict] = None,
     created_cards: Optional[Iterable[str]] = None, expected_run_id: Optional[int] = None,
     fire_lifecycle_hook: bool = True, force: bool = False,
+    operator: Optional[str] = None,
 ) -> bool:
     """``running|ready|blocked|review -> done``; records ``result``.
 
@@ -2766,6 +2835,25 @@ def complete_task(
             conn, task_id, outcome="completed", status="done", summary=handoff_summary,
             metadata=metadata,
         )
+        # P0-D manual-settle marker: completing a run with no worker admission
+        # (including synthesized runs) must carry manual_settle + operator.
+        if not _run_has_admission(conn, task_id, run_id):
+            settled_by = (
+                operator
+                or (metadata.get("operator") if isinstance(metadata, dict) else None)
+                or os.environ.get("HERMES_OPERATOR")
+                or os.environ.get("HERMES_PROFILE")
+                or os.environ.get("USER")
+                or "unknown"
+            )
+            metadata = dict(metadata) if isinstance(metadata, dict) else {}
+            metadata["manual_settle"] = True
+            metadata["manual_settle_operator"] = str(settled_by)
+            if run_id is not None:
+                conn.execute(
+                    "UPDATE task_runs SET metadata = ? WHERE id = ?",
+                    (_json_or_null(metadata), run_id),
+                )
         # Never-claimed task: synthesize a run so the handoff fields survive.
         if run_id is None and (summary or metadata or result or prior_status == "review"):
             synth_summary, synth_metadata = handoff_summary, metadata
@@ -2907,6 +2995,10 @@ def _completed_event_payload(
         cleaned = _cleaned_artifact_paths(metadata)
         if cleaned:
             payload["artifacts"] = cleaned
+        if metadata.get("manual_settle"):
+            payload["manual_settle"] = True
+            if metadata.get("manual_settle_operator"):
+                payload["manual_settle_operator"] = metadata["manual_settle_operator"]
     return payload
 
 
