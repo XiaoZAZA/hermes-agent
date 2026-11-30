@@ -242,6 +242,33 @@ def _adapter_for_subscription(runner: Any, platform: Any, sub: dict, owner_profi
 # --- Collection (runs in a worker thread) ---
 
 
+def _coalesce_wakes_enabled() -> bool:
+    """``kanban.notifier.coalesce_wakes_per_recipient`` (default on): subscriptions that land on
+    the same recipient share ONE wake per tick instead of one wake per subscription.
+    ``auto_subscribe_on_create`` adds a ``notify+wake`` row per card, so four cards failing in
+    the same tick used to wake the creator four times."""
+    try:
+        from hermes_cli.config import load_config_readonly
+        cfg = load_config_readonly()
+        kanban_cfg = cfg.get("kanban") if isinstance(cfg, dict) else None
+        notifier_cfg = kanban_cfg.get("notifier") if isinstance(kanban_cfg, dict) else None
+        if not isinstance(notifier_cfg, dict):
+            return True
+        return bool(notifier_cfg.get("coalesce_wakes_per_recipient", True))
+    except Exception:
+        return True
+
+
+def _recipient_key(d: dict) -> tuple:
+    """Where a claimed batch lands: subscriptions sharing this key reach the same chat thread
+    under the same profile, so one wake can cover all of them."""
+    sub = d["sub"]
+    return (
+        (sub.get("platform") or "").lower(), sub.get("chat_id") or "",
+        sub.get("thread_id") or "", sub.get("notifier_profile") or "",
+    )
+
+
 class _Collector:
     """One tick's claim state: which profiles/platforms this gateway serves and the GC gate."""
 
@@ -291,7 +318,23 @@ class _Collector:
                     continue
                 seen_db_paths.add(resolved_db_path)
                 self.collect_board(slug)
+            self._group_wakes()
         return self.deliveries
+
+    def _group_wakes(self) -> None:
+        """Tag deliveries that land on the same recipient with one shared ``wake_group`` so the
+        last of them wakes once for all (see ``_KanbanNotification.deliver``). A lone delivery
+        stays untagged and keeps the per-subscription path byte for byte."""
+        if not _coalesce_wakes_enabled():
+            return
+        groups: dict[tuple, list[dict]] = {}
+        for d in self.deliveries:
+            groups.setdefault(_recipient_key(d), []).append(d)
+        for members in groups.values():
+            if len(members) > 1:
+                group = {"total": len(members), "seen": 0, "ready": []}
+                for d in members:
+                    d["wake_group"] = group
 
     def _board_has_subs(self, slug: str) -> bool:
         """Cheap read-only probe before the writable connect() (schema init, WAL
@@ -543,6 +586,12 @@ class _KanbanNotification:
         self.adapter: Any = None
         self.is_push_adapter = True
         self.wake_kinds: set = set()
+        # Task ids listed in the "woke agent" log line: this sub alone, or the
+        # whole coalesced group when this note delivers the shared wake.
+        self.wake_ids = self.task_id
+        # Shared with every delivery landing on the same recipient this tick
+        # (see _Collector._group_wakes); None => wake per subscription.
+        self.wake_group: Optional[dict] = d.get("wake_group")
 
     # -- cursor / subscription ops (blocking, run in a fresh-context thread) --
 
@@ -618,11 +667,13 @@ class _KanbanNotification:
             synth += "\n" + t("gateway.kanban.wake.handoff", summary=self.wake_handoff)
         if self.wake_review_detail:
             synth += "\n" + t("gateway.kanban.wake.review_detail", reason=self.wake_review_detail)
-        self.synth = synth + "\n\n" + t("gateway.kanban.wake.guidance")
+        # Body only: wake() appends the shared guidance footer, so a coalesced
+        # group lists every task once and ends with a single footer.
+        self.synth = synth
 
     def _log_woke(self) -> None:
         logger.info("kanban notifier: woke agent for %s on %s/%s profile=%s events=%s",
-                    self.task_id, self.platform_str, self.sub["chat_id"], self.sub_profile or "default", self.wake_kinds)
+                    self.wake_ids, self.platform_str, self.sub["chat_id"], self.sub_profile or "default", self.wake_kinds)
 
     def _served_wake_profile(self) -> Optional[str]:
         """The subscription's profile when THIS gateway is a multiplexer serving it, else ``None``.
@@ -651,13 +702,15 @@ class _KanbanNotification:
         """Wake the creator session (raises on failure): push adapters get a full SessionSource, non-push a raw self-post."""
         from gateway.wake import deliver_wake
         sub = self.sub
+        # One guidance footer per wake, whether it covers one task or a coalesced group.
+        text = self.synth + "\n\n" + t("gateway.kanban.wake.guidance")
         if not self.is_push_adapter:
             # A served profile's raw-session wake runs in THAT profile's scope, in-process: the
             # shared listener's /p/<profile>/ self-post would need the profile's own
             # API_SERVER_KEY, which a route-only profile legitimately does not have, and an
             # unprefixed self-post would resume the session in the DEFAULT profile's store.
             async with self._owner_scope():
-                await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key,
+                await deliver_wake(self.adapter, text=text, session_id=self.session_key,
                                    profile=self._served_wake_profile(),
                                    notification_category="diagnostic" if self.wake_diagnostic else "result")
             self._log_woke()
@@ -687,7 +740,7 @@ class _KanbanNotification:
             if not profile_exists(self.sub_profile):
                 raise RuntimeError(f"Kanban wake profile {self.sub_profile!r} no longer exists")
         async with _async_profile_runtime_scope(self.runner._resolve_profile_home_for_source(_source)):
-            await deliver_wake(self.adapter, text=self.synth, session_id=self.session_key, source=_source,
+            await deliver_wake(self.adapter, text=text, session_id=self.session_key, source=_source,
                                notification_category="diagnostic" if self.wake_diagnostic else "result",
                                display_text=self.synth.partition("\n")[0])
         self._log_woke()
@@ -766,11 +819,34 @@ class _KanbanNotification:
         return True
 
     async def deliver(self) -> None:
+        payloads = await self.deliver_pings()
+        group = self.wake_group
+        if group is None:
+            if payloads is not None:
+                await self.settle_wake(payloads)
+            return
+        # Coalesced (kanban.notifier.coalesce_wakes_per_recipient): every member of the
+        # recipient group checks in; the last one wakes ONCE for all of them and then
+        # settles each cursor. Members whose pings already rewound/dropped just count in.
+        group["seen"] += 1
+        if payloads is not None:
+            group["ready"].append((self, payloads))
+        if group["seen"] < group["total"]:
+            return
+        await _settle_wake_group(group["ready"])
+
+    async def deliver_pings(self) -> Optional[list[tuple]]:
+        """Resolve the route and send this subscription's pings.
+
+        Returns the wake payloads ``(synth_body, wake_diagnostic, wake_kinds)`` to settle
+        (possibly empty), or ``None`` when the subscription was already rewound, dropped
+        or advanced and must NOT be woken or settled again.
+        """
         try:
             self.plat = self.platform_cls(self.platform_str)
         except ValueError:
             await self.advance()
-            return
+            return None
         # Recheck the exact route after claiming: config/adapters can change between ticks. The
         # recheck reads the served profile's session store for a stateless destination, so it runs
         # off the event loop (the claim path already collects in a worker thread).
@@ -780,7 +856,7 @@ class _KanbanNotification:
             logger.debug("kanban notifier: adapter %s disconnected before delivery for %s; rewinding claim",
                          self.platform_str, self.task_id)
             await self.rewind()
-            return
+            return None
         self.adapter = adapter
         from gateway.wake import adapter_supports_push
         self.is_push_adapter = adapter_supports_push(adapter)
@@ -801,10 +877,11 @@ class _KanbanNotification:
                     "kanban notifier: profile of %s on %s is not served (attempt %d/%d): %s",
                     (self.task_id, self.platform_str),
                     "kanban notifier: dropping subscription %s on %s after %d refusals", exc, False)
-            return
+            return None
+        wake_payloads = []
         async with owner_scope:
             if not await self._send_pings():
-                return
+                return None
             # All text pings delivered (or skipped for non-push / wake-only).
             original_events = self.d["events"]
             from gateway.warning_notifications import warning_notifications_enabled
@@ -813,7 +890,6 @@ class _KanbanNotification:
                 [ev for ev in original_events if diagnostic_event(ev)],
                 [ev for ev in original_events if not diagnostic_event(ev)],
             ])
-            wake_payloads = []
             for events in wake_groups:
                 if not events:
                     continue
@@ -825,6 +901,10 @@ class _KanbanNotification:
                 if self.wake_kinds:
                     wake_payloads.append((self.synth, self.wake_diagnostic, self.wake_kinds))
             self.d = {**self.d, "events": original_events}
+        return wake_payloads
+
+    async def settle_wake(self, wake_payloads: list[tuple]) -> None:
+        """Send the wake payloads, then advance the cursor (the dedup mechanism)."""
         is_push = self.is_push_adapter
         from gateway.wake import WakeNotAccepted
 
@@ -854,3 +934,54 @@ class _KanbanNotification:
         # Unsubscribe only on archive; ``done`` is reversible.
         if self.task and self.task.status == "archived":
             await self.unsub()
+
+
+async def _settle_wake_group(ready: list[tuple[_KanbanNotification, list[tuple]]]) -> None:
+    """One merged wake for every subscription that landed on the same recipient this tick.
+
+    Pings were already sent per subscription; only the wake leg is shared. ``ready`` holds
+    the members whose pings succeeded. The wake text lists each task (its own
+    ``gateway.kanban.wake.message`` block); ``wake_diagnostic`` is True only when every
+    event in the group is diagnostic, so one ``blocked needs_input`` turns the wake into a
+    result the recipient must see. Failure keeps the per-subscription rules: ``WakeNotAccepted``
+    rewinds every member, any other error runs each member's ``_wake_failed`` (counter bump,
+    rewind or drop).
+    """
+    if not ready:
+        return
+    bodies: list[str] = []
+    diagnostic = True
+    kinds: set = set()
+    for _note, payloads in ready:
+        for synth, diag, k in payloads:
+            bodies.append(synth)
+            diagnostic = diagnostic and diag
+            kinds |= k
+    leader = ready[0][0]
+    from gateway.wake import WakeNotAccepted
+    if bodies:
+        leader.synth, leader.wake_diagnostic, leader.wake_kinds = "\n\n".join(bodies), diagnostic, kinds
+        leader.wake_ids = ",".join(note.task_id for note, _ in ready)
+        try:
+            await leader.wake()
+        except WakeNotAccepted:
+            for note, _ in ready:
+                await note.rewind()
+            return
+        except Exception as exc:
+            for note, _ in ready:
+                await note._wake_failed(
+                    "kanban notifier: wake-only delivery failed for %s (attempt %d/%d): %s" if note.is_push_adapter
+                    else "kanban notifier: wake self-post failed for %s (attempt %d/%d): %s",
+                    exc,
+                )
+            return
+    for note, _ in ready:
+        if bodies:
+            note.clear_failures()
+        await note.advance()
+        if not note.is_push_adapter:
+            note.clear_failures()
+        # Unsubscribe only on archive; ``done`` is reversible.
+        if note.task and note.task.status == "archived":
+            await note.unsub()
