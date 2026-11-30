@@ -192,6 +192,28 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     return ", ".join(parts)
 
 
+def needs_reconcile_only_hint(held: str) -> Optional[str]:
+    """The operator hint for a "dispatcher stuck" warning whose ONLY hold is the P0-D
+    reconcile gate, else ``None`` (caller keeps its generic advice).
+
+    ``held`` is :func:`describe_suppression`'s line. A ``needs_reconcile``-only hold is the
+    gate working as designed — crashed runs wait for a human — so pointing at venv/PATH/
+    credentials (production: 20 such lines in two days, every one a lone gate hold) sends
+    the operator after a profile fault that does not exist. Any other reason mixed in keeps
+    the generic advice; the held line itself lists every reason.
+    """
+    reasons = {part.split("=", 1)[0].strip() for part in held.split(",") if part.strip()}
+    if reasons != {"needs_reconcile"}:
+        return None
+    held_count = sum(
+        int(part.split("=", 1)[1]) for part in held.split(",") if part.strip().startswith("needs_reconcile=")
+    )
+    return (
+        f"{held_count} crashed run(s) are held by the P0-D reconcile gate pending "
+        f"`hermes kanban claim` / `hermes kanban reclaim` — not a profile health problem."
+    )
+
+
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
 # ``dispatch_once`` and read by ``detect_crashed_workers`` to classify a dead-pid
 # task. Entry: ``pid -> (raw_wait_status, reaped_at_epoch)``; raw status kept so
