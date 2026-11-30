@@ -1,8 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { createClientSessionState } from '@/lib/chat-runtime'
+import { $backgroundStatusBySession } from '@/store/composer-status'
 import { $gatewayState } from '@/store/session'
-import { $sessionStates, dropSessionState, publishSessionState } from '@/store/session-states'
+import { $sessionStates, clearAllSessionStates, dropSessionState, publishSessionState } from '@/store/session-states'
 
 import { clearProfileBackend, profileBackendFeatures, setProfileBackend } from './profile-backend'
 
@@ -250,6 +251,32 @@ describe('host.state busy vs gateway', () => {
     dropSessionState('runtime-a')
     expect(host.state.busyBySession.get()['runtime-a']).toBeUndefined()
     expect(host.state.gateway.get()).toBe('open')
+  })
+})
+
+describe('host.state.sessionDotStateById', () => {
+  afterEach(() => {
+    clearAllSessionStates()
+    $backgroundStatusBySession.set({})
+  })
+
+  it('mirrors the official per-session verdict, keyed by stored id, with a stable reference', () => {
+    publishSessionState('rt-working', { ...createClientSessionState('stored-working'), busy: true })
+    publishSessionState('rt-attention', { ...createClientSessionState('stored-attention'), needsInput: true })
+    publishSessionState('rt-background', createClientSessionState('stored-background'))
+    $backgroundStatusBySession.set({
+      'rt-background': [{ id: 'p1', state: 'running', title: 'job', type: 'background' }]
+    })
+
+    const states = host.state.sessionDotStateById.get()
+    expect(states['stored-working']).toBe('working')
+    expect(states['stored-attention']).toBe('needs-input')
+    expect(states['stored-background']).toBe('background')
+    // No verdict for an untouched id: undefined, never 'idle' (absent ≠ idle).
+    expect(states['stored-untouched']).toBeUndefined()
+
+    // Same inputs, same reference — plugins key re-renders on this.
+    expect(host.state.sessionDotStateById.get()).toBe(states)
   })
 })
 

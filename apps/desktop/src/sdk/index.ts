@@ -91,6 +91,7 @@ import {
   setResumeExhaustedSessionId,
   setSessionOwnerHint
 } from '@/store/session'
+import { $sessionDotStateById, type SessionDotState } from '@/store/session-dot-state'
 import { $focusedStoredSessionId } from '@/store/session-focus'
 import {
   $focusedRuntimeId,
@@ -601,6 +602,11 @@ export const host = {
     model: readonlyAtom<string>($currentModel),
     /** Profile the live gateway is routed to. */
     profile: readonlyAtom<string>($activeGatewayProfile),
+    /** 官方侧栏/窗格标签/切换器共用的「每会话唯一状态」裁决表（见 store/session-dot-state.ts），
+     *  按 stored session id（含压缩谱系别名）键入。缺失 = 无裁决（会话不在当前网关所服务的
+     *  profile、或尚未列入会话表），与 'idle'（裁决为空闲）是两回事——插件须把 undefined 当
+     *  「无意见」走自己的回退路径，不得当 idle 渲染。 */
+    sessionDotStateById: readonlyAtom<Readonly<Record<string, SessionDotState>>>($sessionDotStateById),
     /** Window geometry ({ width, height, narrow }). */
     viewport: readonlyAtom<ViewportRect>($viewport)
   },
