@@ -998,6 +998,24 @@ _PROTOCOL_VIOLATION_ERROR = (
     "matter what it did."
 )
 
+# Agent loop guards that stop a worker on purpose. The worker then exits 0 without a board
+# call, which the sweep above books as a protocol violation -> ``crashed`` -> breaker ->
+# ``gave_up`` (diagnostic, muted wake): wrong on every count — the model halted because it
+# could not proceed, so a human has to decide. Matched against the worker's own last output.
+_STRATEGIC_STOP_RE = re.compile(
+    r"Tool loop hard stop|identical_call_streak_halt|I stopped retrying|stopped retrying", re.IGNORECASE,
+)
+_STRATEGIC_STOP_REASON_LIMIT = 200
+
+
+def _strategic_stop_reason(worker_output: str) -> Optional[str]:
+    """The guard sentence (with a little lead-in, <= 200 chars) that stopped the worker, else None."""
+    m = _STRATEGIC_STOP_RE.search(worker_output)
+    if m is None:
+        return None
+    lo = max(0, m.start() - 120)
+    return ("…" if lo else "") + worker_output[lo:lo + _STRATEGIC_STOP_REASON_LIMIT - (1 if lo else 0)].strip()
+
 
 # Rich panel/rule chrome around the rendered response, and the CLI's own preamble lines.
 _LOG_CHROME = re.compile(r"[─━═╭╮╰╯│┃┌┐└┘]+|☤\s*Hermes")
@@ -1065,11 +1083,19 @@ class _DeadWorker:
     """Worker output matched ``NO_COMMITTED_ENV_MARKER``: the boot died on
     ``NoCommittedEnvironment`` — deterministic, only ``hermes pm repair`` fixes
     it, so ``_account_crashes`` trips the breaker on this first occurrence."""
+    needs_input: bool = False
+    """rc=0 with an agent-loop guard sentence in the worker's last output
+    (``_STRATEGIC_STOP_RE``): the worker halted ITSELF instead of finishing, which is
+    a decision for a human, not a crash. Booked like ``kanban_block(kind=needs_input)``:
+    status ``blocked``, run outcome ``blocked``, no ``consecutive_failures``, no ``gave_up``."""
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
+        # doesn't show a phantom crash for a quota wall; a strategic stop is ``blocked``,
+        # exactly as a worker calling kanban_block would leave its run.
+        if self.needs_input:
+            return "blocked"
         return "rate_limited" if self.rate_limited else "crashed"
 
 
@@ -1089,6 +1115,19 @@ def _classify_dead_worker(
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
+            if dead.protocol_violation:
+                reason = _strategic_stop_reason(worker_output)
+                if reason is not None:
+                    # The worker stopped itself on a loop guard: a human decision, not a
+                    # crash. ``apply_attempt_note`` may still downgrade this to a crash when
+                    # the owner recorded ``worker_lost`` (the turn never finished).
+                    dead.needs_input = True
+                    dead.event_kind = "blocked"
+                    dead.event_payload = {
+                        "pid": pid, "claimer": claimer, "exit_code": dead.code,
+                        "kind": "needs_input", "reason": reason, "strategic_stop": True,
+                        "worker_output": worker_output,
+                    }
             if NO_COMMITTED_ENV_MARKER in worker_output:
                 dead.deterministic_env = True
                 dead.error_text += (
@@ -1190,7 +1229,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, "
+            "block_kind, block_recurrences "
             "FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
@@ -1219,19 +1259,35 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
+            extra_set, extra_params = "", ()
+            if dead.needs_input:
+                # Book it like kanban_block(kind='needs_input'): the kernel's block_task()
+                # cannot run inside this txn (own write_txn + post-commit hook), so reuse
+                # its pieces. ``_route_block`` keeps the unblock-loop recurrence accounting,
+                # so a card that keeps stopping itself routes to triage like any other block.
+                retry_status, dead.event_kind, extra_set, extra_params, block_payload = _kb._route_block(
+                    "needs_input", dead.event_payload["reason"], retry_status,
+                    prev_kind=_kb._row_get(row, "block_kind"),
+                    prev_recurrences=int(_kb._row_get(row, "block_recurrences") or 0),
+                )
+                dead.event_payload = {**block_payload, **dead.event_payload, "retry_status": retry_status}
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
-                "WHERE id = ? AND status = 'running' "
+                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL"
+                + (", " + extra_set if extra_set else "") +
+                " WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, row["id"], pid, row["claim_lock"]),
+                (retry_status, *extra_params, row["id"], pid, row["claim_lock"]),
             )
             if cur.rowcount != 1:
                 continue
             run_id = _kb._end_run(
                 conn, row["id"],
                 outcome=dead.run_outcome, status=dead.run_outcome,
-                error=dead.error_text,
+                # A strategic stop is a decision, not an error: the reason is the run's
+                # summary, as block_task() records it.
+                summary=dead.event_payload["reason"] if dead.needs_input else None,
+                error=None if dead.needs_input else dead.error_text,
                 metadata=dict(dead.event_payload),
             )
             _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
@@ -1245,7 +1301,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if dead.rate_limited or (dead.protocol_violation and not dead.needs_input):
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``:
                 # a rate-limited requeue must show ``check_respawn_guard`` a quota
                 # blocker; a below-budget protocol violation never reaches
@@ -1257,6 +1313,12 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
+            elif dead.needs_input:
+                # Neither crash accounting nor the breaker: the card waits for a human.
+                _kb._log.info(
+                    "kanban: task %s worker pid %s stopped itself on an agent loop guard "
+                    "(rc=0); booked blocked/needs_input instead of crashed", row["id"], pid,
+                )
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))

@@ -234,6 +234,11 @@ def apply_attempt_note(conn, task_id, pid, dead) -> None:
             from hermes_cli.kanban_db_dispatch import _PROTOCOL_VIOLATION_ERROR
             dead.protocol_violation = False
             dead.event_payload.pop("protocol_violation", None)
+            # A strategic stop (agent loop guard in the output) is also an rc=0 reading of a
+            # turn that never finished; the owner's worker_lost evidence outranks it too.
+            dead.needs_input = False
+            dead.event_payload.pop("strategic_stop", None)
+            dead.event_payload.pop("kind", None)
             dead.event_payload["exit_kind"] = dead.kind
             dead.event_kind = "crashed"
             # Keep the worker's last output that _classify_dead_worker appended.
