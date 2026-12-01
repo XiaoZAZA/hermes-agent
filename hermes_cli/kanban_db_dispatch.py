@@ -145,7 +145,11 @@ class DispatchResult:
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """``(task_id, reason)`` skipped by the respawn guard: ``"blocker_auth"``
     (quota/auth error — also auto-blocked), ``"recent_success"`` (completed run
-    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment)."""
+    within guard window), ``"active_pr"`` (GitHub PR URL in a recent comment),
+    ``"needs_reconcile"`` (prior run crashed/interrupted without reconcile)."""
+    needs_reconcile: list[str] = field(default_factory=list)
+    """Task ids skipped because their most recent closed run ended in
+    ``crashed``/``interrupted`` with no subsequent ``reconciled`` event."""
     rate_limited: list[str] = field(default_factory=list)
     """Task ids whose workers bailed on a provider rate-limit / quota wall
     (EX_TEMPFAIL sentinel exit) and were released to ``ready`` WITHOUT counting
@@ -186,6 +190,28 @@ def describe_suppression(results: Iterable[Optional[DispatchResult]]) -> str:
     if pressure:
         parts.append(f"memory_pressure={pressure}")
     return ", ".join(parts)
+
+
+def needs_reconcile_only_hint(held: str) -> Optional[str]:
+    """The operator hint for a "dispatcher stuck" warning whose ONLY hold is the P0-D
+    reconcile gate, else ``None`` (caller keeps its generic advice).
+
+    ``held`` is :func:`describe_suppression`'s line. A ``needs_reconcile``-only hold is the
+    gate working as designed — crashed runs wait for a human — so pointing at venv/PATH/
+    credentials (production: 20 such lines in two days, every one a lone gate hold) sends
+    the operator after a profile fault that does not exist. Any other reason mixed in keeps
+    the generic advice; the held line itself lists every reason.
+    """
+    reasons = {part.split("=", 1)[0].strip() for part in held.split(",") if part.strip()}
+    if reasons != {"needs_reconcile"}:
+        return None
+    held_count = sum(
+        int(part.split("=", 1)[1]) for part in held.split(",") if part.strip().startswith("needs_reconcile=")
+    )
+    return (
+        f"{held_count} crashed run(s) are held by the P0-D reconcile gate pending "
+        f"`hermes kanban claim` / `hermes kanban reclaim` — not a profile health problem."
+    )
 
 
 # Bounded registry of recently-reaped worker exits, filled by the reap loop in
@@ -994,6 +1020,24 @@ _PROTOCOL_VIOLATION_ERROR = (
     "matter what it did."
 )
 
+# Agent loop guards that stop a worker on purpose. The worker then exits 0 without a board
+# call, which the sweep above books as a protocol violation -> ``crashed`` -> breaker ->
+# ``gave_up`` (diagnostic, muted wake): wrong on every count — the model halted because it
+# could not proceed, so a human has to decide. Matched against the worker's own last output.
+_STRATEGIC_STOP_RE = re.compile(
+    r"Tool loop hard stop|identical_call_streak_halt|I stopped retrying|stopped retrying", re.IGNORECASE,
+)
+_STRATEGIC_STOP_REASON_LIMIT = 200
+
+
+def _strategic_stop_reason(worker_output: str) -> Optional[str]:
+    """The guard sentence (with a little lead-in, <= 200 chars) that stopped the worker, else None."""
+    m = _STRATEGIC_STOP_RE.search(worker_output)
+    if m is None:
+        return None
+    lo = max(0, m.start() - 120)
+    return ("…" if lo else "") + worker_output[lo:lo + _STRATEGIC_STOP_REASON_LIMIT - (1 if lo else 0)].strip()
+
 
 # Rich panel/rule chrome around the rendered response, and the CLI's own preamble lines.
 _LOG_CHROME = re.compile(r"[─━═╭╮╰╯│┃┌┐└┘]+|☤\s*Hermes")
@@ -1061,11 +1105,19 @@ class _DeadWorker:
     """Worker output matched ``NO_COMMITTED_ENV_MARKER``: the boot died on
     ``NoCommittedEnvironment`` — deterministic, only ``hermes pm repair`` fixes
     it, so ``_account_crashes`` trips the breaker on this first occurrence."""
+    needs_input: bool = False
+    """rc=0 with an agent-loop guard sentence in the worker's last output
+    (``_STRATEGIC_STOP_RE``): the worker halted ITSELF instead of finishing, which is
+    a decision for a human, not a crash. Booked like ``kanban_block(kind=needs_input)``:
+    status ``blocked``, run outcome ``blocked``, no ``consecutive_failures``, no ``gave_up``."""
 
     @property
     def run_outcome(self) -> str:
         # A rate-limited requeue is recorded as ``rate_limited`` so board history
-        # doesn't show a phantom crash for a quota wall.
+        # doesn't show a phantom crash for a quota wall; a strategic stop is ``blocked``,
+        # exactly as a worker calling kanban_block would leave its run.
+        if self.needs_input:
+            return "blocked"
         return "rate_limited" if self.rate_limited else "crashed"
 
 
@@ -1085,6 +1137,19 @@ def _classify_dead_worker(
         if worker_output:
             dead.error_text += f"{WORKER_OUTPUT_SEP}{worker_output!r}"
             dead.event_payload["worker_output"] = worker_output
+            if dead.protocol_violation:
+                reason = _strategic_stop_reason(worker_output)
+                if reason is not None:
+                    # The worker stopped itself on a loop guard: a human decision, not a
+                    # crash. ``apply_attempt_note`` may still downgrade this to a crash when
+                    # the owner recorded ``worker_lost`` (the turn never finished).
+                    dead.needs_input = True
+                    dead.event_kind = "blocked"
+                    dead.event_payload = {
+                        "pid": pid, "claimer": claimer, "exit_code": dead.code,
+                        "kind": "needs_input", "reason": reason, "strategic_stop": True,
+                        "worker_output": worker_output,
+                    }
             if NO_COMMITTED_ENV_MARKER in worker_output:
                 dead.deterministic_env = True
                 dead.error_text += (
@@ -1186,7 +1251,8 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
     sweep = _CrashSweep()
     with _kb.write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee "
+            "SELECT id, worker_pid, worker_started_at, claim_lock, started_at, assignee, "
+            "block_kind, block_recurrences "
             "FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
@@ -1215,19 +1281,35 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
             apply_attempt_note(conn, row["id"], pid, dead)
             retry_status = _kb._retry_status_for_run(conn, row["id"])
             dead.event_payload["retry_status"] = retry_status
+            extra_set, extra_params = "", ()
+            if dead.needs_input:
+                # Book it like kanban_block(kind='needs_input'): the kernel's block_task()
+                # cannot run inside this txn (own write_txn + post-commit hook), so reuse
+                # its pieces. ``_route_block`` keeps the unblock-loop recurrence accounting,
+                # so a card that keeps stopping itself routes to triage like any other block.
+                retry_status, dead.event_kind, extra_set, extra_params, block_payload = _kb._route_block(
+                    "needs_input", dead.event_payload["reason"], retry_status,
+                    prev_kind=_kb._row_get(row, "block_kind"),
+                    prev_recurrences=int(_kb._row_get(row, "block_recurrences") or 0),
+                )
+                dead.event_payload = {**block_payload, **dead.event_payload, "retry_status": retry_status}
             cur = conn.execute(
                 "UPDATE tasks SET status = ?, claim_lock = NULL, "
-                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL "
-                "WHERE id = ? AND status = 'running' "
+                "claim_expires = NULL, worker_pid = NULL, worker_started_at = NULL"
+                + (", " + extra_set if extra_set else "") +
+                " WHERE id = ? AND status = 'running' "
                 "  AND worker_pid = ? AND claim_lock IS ?",
-                (retry_status, row["id"], pid, row["claim_lock"]),
+                (retry_status, *extra_params, row["id"], pid, row["claim_lock"]),
             )
             if cur.rowcount != 1:
                 continue
             run_id = _kb._end_run(
                 conn, row["id"],
                 outcome=dead.run_outcome, status=dead.run_outcome,
-                error=dead.error_text,
+                # A strategic stop is a decision, not an error: the reason is the run's
+                # summary, as block_task() records it.
+                summary=dead.event_payload["reason"] if dead.needs_input else None,
+                error=None if dead.needs_input else dead.error_text,
                 metadata=dict(dead.event_payload),
             )
             _kb._append_event(conn, row["id"], dead.event_kind, dead.event_payload, run_id=run_id)
@@ -1241,7 +1323,7 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 "outcome": dead.run_outcome,
                 "retry_status": retry_status,
             })
-            if dead.rate_limited or dead.protocol_violation:
+            if dead.rate_limited or (dead.protocol_violation and not dead.needs_input):
                 # Stamp last_failure_error WITHOUT touching ``consecutive_failures``:
                 # a rate-limited requeue must show ``check_respawn_guard`` a quota
                 # blocker; a below-budget protocol violation never reaches
@@ -1253,6 +1335,12 @@ def _reclaim_dead_workers(conn: sqlite3.Connection, board: Optional[str] = None)
                 )
             if dead.rate_limited:
                 sweep.rate_limited.append(row["id"])
+            elif dead.needs_input:
+                # Neither crash accounting nor the breaker: the card waits for a human.
+                _kb._log.info(
+                    "kanban: task %s worker pid %s stopped itself on an agent loop guard "
+                    "(rc=0); booked blocked/needs_input instead of crashed", row["id"], pid,
+                )
             else:
                 sweep.crashed.append(row["id"])
                 sweep.crash_details.append((row["id"], pid, row["claim_lock"], dead))
@@ -2131,6 +2219,41 @@ def _workspace_env_block_reason(assignee: Optional[str], workspace: str) -> Opti
     return None
 
 
+def _reconcile_gate_enabled() -> bool:
+    """Switch for P0-D redispatch reconcile gate (set HERMES_KANBAN_RECONCILE_GATE=0 to disable)."""
+    return os.environ.get("HERMES_KANBAN_RECONCILE_GATE", "1").strip().lower() not in (
+        "0", "false", "no", "off",
+    )
+
+
+def _unreconciled_crashed_run_id(conn: sqlite3.Connection, task_id: str) -> Optional[int]:
+    """Return the latest closed run id if it ended in ``crashed``/``interrupted``
+    and no ``reconciled`` event exists after that run."""
+    last_run = conn.execute(
+        "SELECT id, status, outcome FROM task_runs "
+        "WHERE task_id = ? AND ended_at IS NOT NULL ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if last_run is None:
+        return None
+    if (last_run["outcome"] or "") not in ("crashed", "interrupted") and (
+        last_run["status"] or ""
+    ) not in ("crashed", "interrupted"):
+        return None
+    run_id = int(last_run["id"])
+    max_run_evt = conn.execute(
+        "SELECT COALESCE(MAX(id), 0) AS mid FROM task_events WHERE task_id = ? AND run_id = ?",
+        (task_id, run_id),
+    ).fetchone()
+    after_evt_id = int(max_run_evt["mid"]) if max_run_evt else 0
+    reconciled = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'reconciled' "
+        "AND (run_id = ? OR id > ?) LIMIT 1",
+        (task_id, run_id, after_evt_id),
+    ).fetchone()
+    return None if reconciled is not None else run_id
+
+
 def _dispatch_lane_task(
     conn: sqlite3.Connection,
     row: sqlite3.Row,
@@ -2193,6 +2316,26 @@ def _dispatch_lane_task(
             with _kb.write_txn(conn):
                 _kb._append_event(conn, task_id, "respawn_guarded", {"reason": guard_reason})
         return False
+    # P0-D redispatch gate: skip cards whose latest closed run was crashed/interrupted
+    # without a subsequent ``reconciled`` event, and mark ``needs_reconcile``.
+    if _reconcile_gate_enabled():
+        crashed_run_id = _unreconciled_crashed_run_id(conn, task_id)
+        if crashed_run_id is not None:
+            result.needs_reconcile.append(task_id)
+            result.respawn_guarded.append((task_id, "needs_reconcile"))
+            if not dry_run:
+                with _kb.write_txn(conn):
+                    already = conn.execute(
+                        "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'needs_reconcile' "
+                        "AND run_id = ? LIMIT 1",
+                        (task_id, crashed_run_id),
+                    ).fetchone()
+                    if already is None:
+                        _kb._append_event(
+                            conn, task_id, "needs_reconcile",
+                            {"crashed_run_id": crashed_run_id}, run_id=crashed_run_id,
+                        )
+            return False
 
     def _count_spawn(name: str) -> None:
         # Later rows in this tick respect the per-profile cap; subsequent

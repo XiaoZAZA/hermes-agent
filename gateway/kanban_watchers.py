@@ -37,6 +37,22 @@ _GC_INTERVAL_SECONDS = 3600.0
 _HEALTH_WINDOW = 6
 
 
+def _stuck_advice(held: str) -> str:
+    """Operator advice for the "dispatcher stuck" warning; ``held`` is ``describe_suppression``'s line.
+
+    A hold that is nothing but the P0-D reconcile gate is the gate working as designed, so
+    the hint names the release commands instead of sending the operator after a profile
+    fault (venv/PATH/credentials) that does not exist. Mixed or unknown holds keep the
+    generic advice. Same split as ``kanban_ops._stuck_warning_line`` (the standalone
+    dispatcher); the in-gateway watcher builds its own line, so it must consult the hint too.
+    """
+    from hermes_cli import kanban_db_dispatch as _kbd
+
+    return _kbd.needs_reconcile_only_hint(held) or (
+        "Check profile health (venv, PATH, credentials) and `hermes kanban list --status ready`."
+    )
+
+
 class GatewayKanbanWatchersMixin:
     """Kanban watcher / notifier / dispatcher loops for GatewayRunner."""
 
@@ -314,10 +330,9 @@ class GatewayKanbanWatchersMixin:
                     held = _kbd.describe_suppression(res for _slug, res in (results or []))
                     logger.warning(
                         "kanban dispatcher stuck: ready queue non-empty for "
-                        "%d consecutive ticks but 0 workers spawned.%s Check "
-                        "profile health (venv, PATH, credentials) and "
-                        "`hermes kanban list --status ready`.",
+                        "%d consecutive ticks but 0 workers spawned.%s %s",
                         bad_ticks, f" Last tick held back: {held}." if held else "",
+                        _stuck_advice(held),
                     )
                     last_warn_at = now
             except asyncio.CancelledError:
