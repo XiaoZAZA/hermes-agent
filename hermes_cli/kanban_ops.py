@@ -169,6 +169,25 @@ _DAEMON_DEPRECATED = (
 )
 
 
+def _stuck_warning_line(bad_ticks: int, held: str, now: int) -> str:
+    """The "dispatcher stuck" line. ``held`` is ``kbd.describe_suppression``'s line.
+
+    A hold that is nothing but the P0-D reconcile gate is the gate working as designed, so
+    the hint names the release commands instead of sending the operator after a profile
+    fault (venv/PATH/credentials) that does not exist. Mixed or unknown holds list every
+    reason and keep the generic advice.
+    """
+    held_part = f" Last tick held back: {held}." if held else ""
+    advice = kbd.needs_reconcile_only_hint(held) or (
+        "Check profile health (venv, PATH, credentials) and `hermes kanban list --status ready` / "
+        "`hermes kanban list --status blocked` for recent spawn_failed tasks."
+    )
+    return (
+        f"[{_fmt_ts(now)}] WARN dispatcher stuck: ready queue non-empty for {bad_ticks} "
+        f"consecutive ticks but 0 workers spawned successfully.{held_part} {advice}"
+    )
+
+
 def _cmd_daemon(args: argparse.Namespace) -> int:
     """Deprecated — the dispatcher now runs inside the gateway. Kept so old
     scripts/systemd units get a clear migration message; ``--force`` (hidden
@@ -223,14 +242,8 @@ def _cmd_daemon(args: argparse.Namespace) -> int:
         if health_state["bad_ticks"] >= HEALTH_WINDOW:
             now = int(time.time())
             if now - health_state["last_warn_at"] >= 300:
-                held = kbd.describe_suppression([res])
-                held = f" Last tick held back: {held}." if held else ""
                 print(
-                    f"[{_fmt_ts(now)}] WARN dispatcher stuck: ready queue non-empty for "
-                    f"{health_state['bad_ticks']} consecutive ticks but 0 workers spawned "
-                    f"successfully.{held} Check profile health (venv, PATH, credentials) and `hermes "
-                    f"kanban list --status ready` / `hermes kanban list --status blocked` for "
-                    f"recent spawn_failed tasks.",
+                    _stuck_warning_line(health_state["bad_ticks"], kbd.describe_suppression([res]), now),
                     file=sys.stderr, flush=True,
                 )
                 health_state["last_warn_at"] = now

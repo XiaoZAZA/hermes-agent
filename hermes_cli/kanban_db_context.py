@@ -154,21 +154,23 @@ def _ctx_prior_attempts(lines: list[str], conn: sqlite3.Connection, task_id: str
         lines.append("")
 
 
-def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str, now: int) -> None:
+def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task: Task, now: int, *, registered: Optional[set[str]]) -> None:
     """Done-parent handoffs: newest ``completed`` run's summary+metadata,
     falling back to ``task.result`` for pre-runs-table data. Stamped with a
-    relative age so the worker re-verifies stale upstream results."""
+    relative age so the worker re-verifies stale upstream results. External
+    inputs expose the contract, without importing another scope's run data."""
+    from hermes_cli.kanban_dependency_contract.validation import dependency_input, task_workflow
+
+    scoped = registered is not None
+    workflow = task_workflow(task.body, task.project_id) if scoped else None
     parent_rows = conn.execute(
-        "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id", (task_id,),
+        "SELECT parent_id FROM task_links WHERE child_id = ? ORDER BY parent_id", (task.id,),
     ).fetchall()
     wrote_header = False
     for pid in (r["parent_id"] for r in parent_rows):
         pt = _kb.get_task(conn, pid)
         if not pt or pt.status != "done":
             continue
-        runs = [r for r in _kb.list_runs(conn, pid) if r.outcome == "completed"]
-        runs.sort(key=lambda r: r.started_at, reverse=True)
-        run = runs[0] if runs else None
         if not wrote_header:
             lines.append("## Parent task results")
             lines.append(
@@ -179,6 +181,30 @@ def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str
                 "source before acting on it as current._"
             )
             wrote_header = True
+        unconfirmed = scoped and (task.project_id not in registered or pt.project_id not in registered)
+        external = scoped and (
+            unconfirmed or pt.project_id != task.project_id
+            or task_workflow(pt.body, pt.project_id) != workflow
+        )
+        if external:
+            age = _relative_age(pt.completed_at or None, now)
+            lines.append(f"### {pid}" + (f" (completed {age})" if age else ""))
+            if unconfirmed:
+                lines.append("External dependency: no verified artifact declaration.")
+                lines.append("")
+                continue
+            try:
+                declaration = dependency_input(pid, pt.project_id, task.project_id, task.body)
+            except (ValueError, RecursionError):
+                lines.append("External dependency: no verified artifact declaration.")
+            else:
+                lines.append(f"External artifact: {_ctx_cap(declaration['artifact'])}")
+                lines.append(f"Intended use: {_ctx_cap(declaration['use'])}")
+            lines.append("")
+            continue
+        runs = [r for r in _kb.list_runs(conn, pid) if r.outcome == "completed"]
+        runs.sort(key=lambda r: r.started_at, reverse=True)
+        run = runs[0] if runs else None
         done_ts = run.ended_at if run is not None and run.ended_at else (pt.completed_at or None)
         age = _relative_age(done_ts, now)
         lines.append(f"### {pid}" + (f" (completed {age})" if age else ""))
@@ -194,18 +220,34 @@ def _ctx_parent_results(lines: list[str], conn: sqlite3.Connection, task_id: str
         lines.append("")
 
 
-def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, now: int) -> None:
+def _ctx_role_history(lines: list[str], conn: sqlite3.Connection, task: Task, now: int, *, registered: Optional[set[str]]) -> None:
     """The assignee's 5 most recent completed runs on OTHER tasks — implicit
     role continuity without wiring anything into SOUL.md / MEMORY.md."""
     if not task.assignee:
         return
-    role_rows = conn.execute(
-        "SELECT t.id, t.title, r.summary, r.ended_at "
+    scoped = registered is not None
+    if scoped and task.project_id not in registered:
+        return
+    rows = conn.execute(
+        "SELECT t.id, t.title, t.body, r.summary, r.ended_at "
         "FROM task_runs r JOIN tasks t ON r.task_id = t.id "
         "WHERE r.profile = ? AND r.task_id != ? "
         "  AND r.outcome = 'completed' "
-        "ORDER BY r.ended_at DESC LIMIT 5", (task.assignee, task.id),
-    ).fetchall()
+        + ("AND t.project_id = ? " if scoped else "")
+        + "ORDER BY r.ended_at DESC"
+        + ("" if scoped else " LIMIT 5"),
+        (task.assignee, task.id, task.project_id) if scoped else (task.assignee, task.id),
+    )
+    role_rows = []
+    from hermes_cli.kanban_dependency_contract.validation import task_workflow
+
+    current_workflow = task_workflow(task.body, task.project_id) if scoped else None
+    for row in rows:
+        if scoped and task_workflow(row["body"], task.project_id) != current_workflow:
+            continue
+        role_rows.append(row)
+        if len(role_rows) == 5:
+            break
     if not role_rows:
         return
     lines.append(f"## Recent work by @{task.assignee}")

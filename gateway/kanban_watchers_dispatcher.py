@@ -292,7 +292,9 @@ class _KanbanDispatcher:
             # dispatch_once runs off-turn, where get_secret fails closed (#151126).
             with _default_profile_secret_scope(), _kb.pin_first_board_resolution():
                 conn = _kbc().connect(board=slug)
-                return _kbd().dispatch_once(conn, board=slug, **kwargs)
+                result = _kbd().dispatch_once(conn, board=slug, **kwargs)
+                self._record_profile_capacity(Path(fingerprint[0]), result)
+                return result
         except Exception as exc:
             if self.is_corrupt_board_db_error(exc):
                 self.disabled_corrupt_boards[slug] = (fingerprint, time.monotonic())
@@ -311,6 +313,17 @@ class _KanbanDispatcher:
             if conn is not None:
                 with contextlib.suppress(Exception):
                     conn.close()
+
+    def _record_profile_capacity(self, db_path: Path, result) -> None:
+        from hermes_cli.kanban_dispatch_capacity import record_profile_capacity
+
+        try:
+            record_profile_capacity(
+                db_path, cap=self.settings.max_in_progress_per_profile,
+                deferred=result.skipped_per_profile_capped, interval=self.settings.interval,
+            )
+        except OSError:
+            logger.debug("kanban dispatcher: unable to publish profile capacity", exc_info=True)
 
     def tick_once(self) -> list[tuple[str, Optional[object]]]:
         """Run one dispatch_once per board. Returns (slug, result) pairs."""
