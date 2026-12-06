@@ -17,7 +17,7 @@ import sys
 import threading
 import time
 import uuid
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone, UTC
 
 # fcntl is Unix-only; Windows uses msvcrt
@@ -448,7 +448,7 @@ def _merge_mcp_into_per_job_toolsets(per_job: list[str], cfg: dict) -> list[str]
     if "no_mcp" in per_job:
         return result
     # lazy: avoid heavy hermes_cli import at module load; shares MCP-membership with gateway/CLI
-    from hermes_cli.tools_config import enabled_mcp_server_names
+    from tools.toolsets import enabled_mcp_server_names
     enabled_mcp = enabled_mcp_server_names(cfg)
     # A job names an MCP server by its TOOLSET name (``mcp-<server>``) or by the bare alias the
     # registry registers for it; compare against BOTH, or a job that named one server never matched
@@ -491,7 +491,7 @@ def _resolve_cron_enabled_toolsets(job: dict, cfg: dict) -> list[str]:
             return []
         return _merge_mcp_into_per_job_toolsets(list(per_job), cfg or {})
     try:
-        from hermes_cli.tools_config import _get_platform_tools  # lazy: avoid heavy import at cron module load
+        from tools.toolsets import _get_platform_tools  # lazy: avoid heavy import at cron module load
         return sorted(_get_platform_tools(cfg or {}, "cron"))
     except Exception as exc:
         raise RuntimeError(
@@ -527,7 +527,7 @@ from cron.jobs import (
     _ensure_cron_dir, advance_next_runs, claim_dispatch, claim_job_for_fire, fire_claim_fence,
     clear_run_claim, get_due_jobs, heartbeat_fire_claim, heartbeat_run_claim, mark_job_run,
     save_job_output, self_removal_delivery_allowed, self_removal_delivery_scope, use_cron_store)
-from cron import store_health
+from cron import job_args as _job_args, store_health
 from cron.execution_identity import enter_cron_execution, exit_cron_execution
 from cron.executions import (
     FIRER_FINISHED_STATES, _TERMINAL_STATES, HANDOFF_ADOPTION_GRACE_SECONDS, create_execution, finish_execution,
@@ -541,27 +541,10 @@ from cron.fire_claim_loss import adopt_worker_fire_claim, record_discarded_resul
 from cron.cancellation import (CancelRequest, _CancelEventLike, _CombinedCancelEvent, cancel_reason,
                                clear_cancel, finish_lost_execution,
                                run_job_unless_cancelled as _run_job_unless_cancelled)
+from cron.scheduler_turn_verdict import CRON_FAILURE_MARKER, _cron_failure_marker_error, refused_turn_error
 
 # Response marker that suppresses delivery (output is still saved locally for audit).
 SILENT_MARKER = "[SILENT]"
-
-# Agent-declared failure marker for cron runs. Unlike SILENT, it is deliberately strict so a
-# report that merely quotes the token cannot turn a healthy run into a failed one.
-CRON_FAILURE_MARKER = "[CRON_FAILURE]"
-
-
-def _cron_failure_marker_error(text: str) -> Optional[str]:
-    """Return failure evidence when an agent response declares a cron failure.
-
-    Only the exact, standalone first line is control text. The caller keeps the complete response
-    in the saved run output while routing this evidence through normal failure bookkeeping.
-    """
-    lines = (text or "").splitlines()
-    if not lines or lines[0].rstrip() != CRON_FAILURE_MARKER:
-        return None
-    evidence = "\n".join(lines[1:]).strip()
-    return evidence or "Cron agent reported failure."
-
 
 def _is_cron_silence_response(text: str) -> bool:
     """True when a cron final response should suppress delivery: ``[SILENT]`` (or SILENT /
@@ -896,12 +879,13 @@ def _cron_interval_minutes(expr: str) -> Optional[float]:
             from cron.jobs import croniter as _croniter
             from datetime import datetime
 
-            base = datetime.now()
-            it = _croniter(expr, base)
-            first = it.get_next(datetime)
-            second = it.get_next(datetime)
-            gap = (second - first).total_seconds() / 60.0
-            result = gap if gap > 0 else None
+            if _croniter is not None:
+                base = datetime.now()
+                it = _croniter(expr, base)
+                first = it.get_next(datetime)
+                second = it.get_next(datetime)
+                gap = (second - first).total_seconds() / 60.0
+                result = gap if gap > 0 else None
     # Cache a real cadence or a bad-expr None (croniter loaded, expr invalid: stable). Skip the
     # None from a transient croniter ImportError so it can't pin the floor allowance for the
     # process lifetime once the import recovers.
@@ -1283,7 +1267,7 @@ def _interpreter_shutting_down(exc: Optional[BaseException] = None) -> bool:
     ``asyncio.run``, or a fresh pool) is doomed and only pollutes ``errors.log`` with a traceback. See
     #55924, #58720.
     """
-    from tools.interpreter_shutdown import interpreter_shutting_down
+    from agent.interpreter_shutdown import interpreter_shutting_down
 
     return interpreter_shutting_down(exc)
 
@@ -1470,15 +1454,7 @@ def _run_no_agent_job(
     """no_agent short-circuit — the script IS the job (no AIAgent, no tokens). stdout → delivered
     verbatim; empty stdout or wakeAgent=false → silent success; non-zero exit/timeout → error alert.
     """
-    # Load .env first so auto-delivery can resolve *_HOME_CHANNEL: the agent path's per-run dotenv
-    # reload never runs for no_agent jobs. Does not override existing values.
-    try:
-        from hermes_cli.env_loader import load_hermes_dotenv
-
-        load_hermes_dotenv(hermes_home=_get_hermes_home())
-    except Exception:
-        logger.debug("Job '%s': no_agent .env reload failed", job_id, exc_info=True)
-
+    prepare_no_agent_delivery(job, job_id)  # .env + delivery code loaded before the script runs
     script_path = job.get("script")
     # Legacy/hand-edited no_agent job without a script: pause it, or it re-fires every tick.
     if not str(script_path or "").strip():
@@ -1723,8 +1699,8 @@ def _resolve_job_runtime(job: dict, job_id: str, jc: _CronJobConfig) -> tuple[di
             # api_mode must derive from the model actually run, not the stale persisted default.
             "target_model": model,
         }
-        if job.get("base_url"):
-            runtime_kwargs["explicit_base_url"] = job.get("base_url")
+        if job.get("base_url"):  # an accepted loopback alias goes to its configured endpoint (#73694)
+            runtime_kwargs["explicit_base_url"] = _job_args.cron_send_base_url(job.get("provider"), job["base_url"])
         return resolve_runtime_provider(**runtime_kwargs), model
     except Exception as resolve_exc:
         # Walk the fallback chain on AuthError AND transient network/DNS failures (e.g. during
@@ -1795,7 +1771,7 @@ def _init_cron_mcp_tools(job_id: str) -> None:
         # paths called discover_mcp_tools() at startup. Idempotent: subsequent ticks short-circuit on
         # already-connected servers inside register_mcp_servers(). Non-fatal on failure: a broken MCP server
         # shouldn't kill an otherwise-working cron job. See #4219.
-        from tools.mcp.discovery import discover_mcp_tools
+        from tools.mcp.manager import discover_mcp_tools
         _mcp_tools = discover_mcp_tools()
         if _mcp_tools:
             logger.info("Job '%s': %d MCP tool(s) available", job_id, len(_mcp_tools))
@@ -2014,6 +1990,8 @@ def _final_response_from_result(result: dict, job_id: str, job_name: str, AIAgen
     max_iteration_summary = is_max_iteration_handoff(result)
     if result.get("failed") is True or (result.get("completed") is False and not max_iteration_summary):
         raise RuntimeError(result.get("error") or final_response_text or "agent reported failure")
+    if (err := refused_turn_error(result, result.get("final_response") or "")):
+        raise RuntimeError(err)
     if max_iteration_summary:
         logger.warning(
             "Job '%s' reached the iteration limit but produced a final fallback response; "
@@ -2298,7 +2276,7 @@ class _CronRunScope:
         # concurrent jobs); copy_context() carries it into the agent thread.
         self._non_dispatcher_token = enter_non_dispatcher_owned_context()
         # Each run is its own MCP spend "chat" (its approval session key is "" for every job).
-        from tools.mcp.costs import bind_run
+        from tools.mcp.policy import bind_run
         self._spend_token = bind_run(self.task_id)
 
     def exit(self) -> None:
@@ -2312,7 +2290,7 @@ class _CronRunScope:
         if self._non_dispatcher_token is not None:
             exit_non_dispatcher_owned_context(self._non_dispatcher_token)
         if self._spend_token is not None:
-            from tools.mcp.costs import unbind_run
+            from tools.mcp.policy import unbind_run
             unbind_run(self._spend_token)
         for name in _CRON_DELIVERY_VARS:
             self._var_map[name].set("")
@@ -2342,7 +2320,7 @@ class _CronAgentSetup:
     """Everything ``AIAgent(...)`` needs that is resolved from job + config (or a preflight block)."""
     blocked: Optional[_RunResult] = None
     model: str = ""
-    runtime: dict = None
+    runtime: dict = field(default_factory=dict)
     prefill_messages: Any = None
     max_iterations: Any = None
     reasoning_config: Any = None
@@ -2487,19 +2465,20 @@ def run_job(
     _cron_session_id = (owner_execution[1] if owner_execution is not None else
                         f"cron_{job_id}_{_hermes_now().strftime('%Y%m%d_%H%M%S')}")
     agent = None
-    model = ""
+    model, result = "", None
     _session_db = None
     _audit: Optional[_FireAudit] = None
-    _worker_state: dict = {}
+    result, _worker_state = {}, {}  # result outlives the try: a turn failed after it returned keeps its usage
     scope = None
     try:
         early, prompt = _prepare_job_prompt(job, job_id, job_name, extra_prompt, cancel_event)
         if early is not None:
             return early
+        prompt_text = prompt or ""
         from run_agent import AIAgent
 
         logger.info("Running job '%s' (ID: %s)", job_name, job_id)
-        logger.info("Prompt: %s", prompt[:100])
+        logger.info("Prompt: %s", prompt_text[:100])
         scope = _CronRunScope(job, job_id, execution_id)
         scope.enter()
         if scope.workdir:
@@ -2552,13 +2531,12 @@ def run_job(
         from storage_user_copy import error_type_name
         error_msg = f"{error_type_name(e)}: {e!s}"
         logger.exception("Job '%s' failed: %s", job_name, error_msg)
-        # Cowork-style unreachable-model re-run (cron/unreachable_retry.py): flag failures where
-        # the model was never reached (transient network/DNS, zero API calls) so the bookkeeping
-        # tail can schedule a bounded automatic re-run instead of waiting a full period.
+        # Bounded automatic re-runs (cron/unreachable_retry.py): flag failures proven
+        # side-effect-free (model never reached, or session storage locked before any
+        # tool ran) so bookkeeping can re-run instead of waiting a full period.
         try:
-            from cron.unreachable_retry import is_model_unreachable_failure
-            if is_model_unreachable_failure(e, agent):
-                job["_model_unreachable"] = True
+            from cron.unreachable_retry import flag_transient_retry_failure
+            flag_transient_retry_failure(job, e, agent, result)
             # Provider usage window closed for a known duration (cron/quota_hold.py): flag it so the
             # bookkeeping tail parks the job past the window instead of re-firing into it (#89376).
             from cron.quota_hold import hold_seconds_from_failure
@@ -2569,7 +2547,7 @@ def run_job(
             logger.debug("Job '%s': unreachable-failure classification failed", job_id)
         # No audit row when we failed before the agent existed; the audit write must never raise.
         if _audit is not None:
-            _audit.write({}, error_msg)
+            _audit.write(result, error_msg)
         from cron.scheduler_diagnostics import format_run_error
         output = (
             _run_doc_header(job, f"{job_name} (FAILED)", job_id, prompt)
@@ -2989,11 +2967,11 @@ def _save_compose_deliver(
         output_file=output_file, agent_declared=d.agent_declared)
     # Whitespace-only == empty: skip delivery; the guard below marks it a soft failure.
     d.should_deliver = bool(deliver_content.strip()) and not _silent_alert
-    if d.should_deliver and not d.success and job.get("_model_unreachable"):
-        # The model was never reached and a bounded automatic re-run will be scheduled
+    if d.should_deliver and not d.success and (job.get("_model_unreachable") or job.get("_session_storage_busy")):
+        # No tool ran and a bounded automatic re-run will be scheduled
         # (cron/unreachable_retry.py): hold the failure notice — the re-run either
         # delivers the real result or, once the ladder is exhausted, the next failure
-        # alerts normally. Mirrors Cowork's silent 5/15/30-minute re-runs.
+        # alerts normally. Mirrors Cowork's silent re-runs.
         from cron.unreachable_retry import will_retry
         if will_retry(job):
             d.should_deliver = False
@@ -3218,7 +3196,7 @@ def _run_one_job_body(
         # and bookkeeping (gateway/run.py _profile_runtime_scope does the same per turn) — else the
         # ticker reads process-global TERMINAL_* env another profile pinned (#68559, #98581). A
         # malformed policy installs a refusal scope: terminal execution raises instead.
-        from tools.terminal_scope import (
+        from terminal_backends.terminal_scope import (
             install_profile_terminal_scope)
 
         _terminal_scope_token = install_profile_terminal_scope(_get_hermes_home())
@@ -3383,7 +3361,7 @@ def _run_one_job_body(
         if _fire_scope_tokens is not None:
             _reset_fire_secret_scope(_fire_scope_tokens)
         if _terminal_scope_token is not None:
-            from tools.terminal_scope import reset_terminal_scope
+            from terminal_backends.terminal_scope import reset_terminal_scope
 
             reset_terminal_scope(_terminal_scope_token)
 
@@ -3526,7 +3504,7 @@ def _launch_external_cron_worker(job: dict) -> bool:
 
     from agent.secret_scope import is_multiplex_active
     from cron.scheduler_provider import routed_profile_fire
-    from tools.environments.local import build_subprocess_env, strip_launch_profile_env
+    from terminal_backends.local import build_subprocess_env, strip_launch_profile_env
     from gateway.systemd_scope import (
         restart_safe_gateway_child_argv,
         scoped_spawn_lost_user_bus,
@@ -4104,7 +4082,7 @@ def _sweep_mcp_orphans() -> None:
     """Reap MCP stdio orphans (only PIDs flagged by tools.mcp.client._run_stdio's finally block);
     run AFTER jobs finish so live sessions are never touched."""
     try:
-        from tools.mcp.lifecycle import _kill_orphaned_mcp_children
+        from tools.mcp.runtime import _kill_orphaned_mcp_children
         _kill_orphaned_mcp_children()
     except Exception as _e:
         logger.debug("Post-tick MCP orphan cleanup failed: %s", _e)
@@ -4279,6 +4257,7 @@ from cron.scheduler_prompt import (
 from cron.scheduler_preflight import (
     BLOCKED_CONFIG_MARKER, BLOCKED_CONFIG_SILENT_MARKER, _cron_preflight_enabled,
     _empty_requested_mcp_toolsets, _is_transient_provider_resolve_error, _preflight_job_config,
+    prepare_no_agent_delivery,
 )
 
 

@@ -27,6 +27,7 @@ from typing import Any, Dict, Optional
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse, JSONResponse, Response, StreamingResponse
+from starlette.datastructures import UploadFile as StarletteUploadFile
 
 from agent.file_safety import (
     HOME_CREDENTIAL_DIRS, HOME_CREDENTIAL_FILES, deny_key, deny_path_under, get_nt_namespace_error,
@@ -383,7 +384,7 @@ def _fs_find_git_root(start: Path) -> str | None:
 def _fs_default_cwd(profile: Optional[str] = None) -> str:
     """The host folder a new session or browser terminal of *profile* starts in: its
     ``terminal.cwd`` when that names a folder, else the home folder."""
-    from tools.terminal_scope import TerminalPolicyUnavailable, build_profile_terminal_scope
+    from terminal_backends.terminal_scope import TerminalPolicyUnavailable, build_profile_terminal_scope
 
     with _profile_scope(profile) as scoped:
         if scoped is None:
@@ -438,7 +439,7 @@ def _fs_backend(profile: Optional[str] = None):
     which each route answers on its own.
     """
     from hermes_cli.ssh_workspace_fs import SshWorkspaceFsError, get_ssh_workspace_fs
-    from tools.terminal_tool_config import coerce_ssh_remote_cwd
+    from terminal_backends.config import coerce_ssh_remote_cwd
 
     _fs_profile_home(profile)  # 409 for a profile a plugin runs elsewhere, before its config names a machine to dial
     with _profile_scope(profile):
@@ -1047,7 +1048,7 @@ def upload_managed_file(payload: ManagedFileUpload, request: Request):
 
 
 async def stream_upload_to_path(
-    file: UploadFile,
+    file: StarletteUploadFile,  # a parsed form's part, or FastAPI's subclass
     target: Path,
     *,
     too_large: str,

@@ -681,10 +681,9 @@ class AuthorityConnection:
 
     async def resume(self, ref, params):
         from gateway.session_local_inventory import snapshot_info
-        replay_from = self.replay_cursors.pop(ref.session_id, None)
-        reconnect = ref.session_id in self.reconnects
-        self.reconnects.discard(ref.session_id)
         requested = ref.session_id
+        replay_from = self.replay_cursors.get(requested)
+        reconnect = requested in self.reconnects
         if 'latest' in params:
             # Bare `-c` / `--resume latest`: the most recent session of that surface family the
             # actor may read (workspace first), resolved by the owner like a title.
@@ -753,6 +752,10 @@ class AuthorityConnection:
             opening = open_local(self.authority, ref)
         try:
             snapshot = await self.authority.attach(self.actor, ref, history=not omit, replay_from=replay_from)
+            if self.replay_cursors.get(requested) == replay_from:
+                self.replay_cursors.pop(requested, None)
+            if reconnect:
+                self.reconnects.discard(requested)
             self.subscriptions[ref.session_id] = snapshot.subscription_id
             self.handed_back.discard(ref.session_id)
             self._spawn_notice(ref)
@@ -913,7 +916,7 @@ class AuthorityConnection:
         if ref.session_id not in self.subscriptions:
             raise AuthorityRefusal('permission_denied')
         forbidden = set(params) - {'session_id', 'text', 'submission_id', 'input_id', 'queued', 'attachments', 'finite', 'unattended',
-                                   'surface', 'voice_context', 'interrupted', 'voice_turn', 'display_kind', 'title_preview',
+                                   'hermes_launched', 'surface', 'voice_context', 'interrupted', 'voice_turn', 'display_kind', 'title_preview',
                                    'turn_author', 'api_text', 'model_override', 'clarify_batch'}
         if forbidden:
             raise AuthorityRefusal('invalid_params')
@@ -964,7 +967,14 @@ class AuthorityConnection:
             # a finite viewer reads its ledger (tokens, cost, model, exit reason) from here, the same
             # dict the in-process one-shot wrote from `run_conversation`.
             from gateway.session_results import admission_result
-            saved = admission_result(authority_persistence(self.authority), receipt.admission_id)
+            # A full disk ended it unsaved: the result settlement will store. Snapshot it BEFORE the
+            # storage read, since a settlement landing in between clears ``shown`` after the read missed.
+            live = self.authority.sessions.get(ref.session_id)
+            pending = None
+            if live is not None:
+                with live.event_stream.lock:
+                    pending = live.shown.get(receipt.admission_id, (None, None))[1]
+            saved = admission_result(authority_persistence(self.authority), receipt.admission_id) or pending
             if saved is not None:
                 out['result'] = saved['result']
                 out['usage'] = saved.get('usage') or {}

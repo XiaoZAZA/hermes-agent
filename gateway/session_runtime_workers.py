@@ -1,11 +1,13 @@
 """Physical worker liveness and cooperative Stop across every served authority."""
 import asyncio
-from contextlib import suppress
+from contextlib import nullcontext, suppress
 import logging
 
 from gateway.session_authorities import all_authorities
 
 logger = logging.getLogger(__name__)
+
+WORK_COUNT_PUBLISH_S = 0.25
 
 
 def executing_sessions(authority):
@@ -106,14 +108,43 @@ def interrupt_side_agents(runner, reason):
     return count
 
 
+def publish_work_count(authority):
+    """Re-publish the runner's in-flight count at once, for owner work that just started: a
+    dashboard or lifecycle guard reading ``gateway_state.json`` must not see it idle."""
+    persist = getattr(getattr(authority, 'runner', None), '_persist_active_agents', None)
+    if persist is not None:
+        persist()
+
+
 def persist_work_count(authority, _task=None):
     """Re-publish the runner's in-flight count when owner work it counts (a drain, a tracked
     mutation, a mailbox operation) ends: the agent-slot release that last wrote
     ``gateway_state.json`` ran while that work was still live, so without this write the
-    persisted count never returns to zero."""
-    persist = getattr(getattr(authority, 'runner', None), '_persist_active_agents', None)
-    if persist is not None:
+    persisted count never returns to zero. Each publish recounts every mounted session and
+    rewrites the file, and a boot's backlog of closes ends work several times per close
+    (#160731): on the owner loop, an end within ``WORK_COUNT_PUBLISH_S`` of the publish this
+    function made waits for one publish at the end of that window, so after an end the published
+    count trails the live one by at most that long."""
+    runner = getattr(authority, 'runner', None)
+    persist = getattr(runner, '_persist_active_agents', None)
+    if runner is None or persist is None:
+        return
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:
         persist()
+        return
+    if getattr(runner, '_work_count_window', None) is loop:
+        runner._work_count_changed = True
+        return
+    persist()
+
+    def close_window():
+        runner._work_count_window = None
+        if runner.__dict__.pop('_work_count_changed', False):
+            persist_work_count(authority)
+    runner._work_count_window = loop
+    loop.call_later(WORK_COUNT_PUBLISH_S, close_window)
 
 
 def mutation_tasks(authority):
@@ -210,7 +241,41 @@ def physical_workers(authority):
             yield worker, holder
 
 
+def track_owner_thread(authority, thread):
+    """*thread* (not yet started) does this profile's store work outside any turn: retirement waits
+    for it (``join_authority_work``) before the store and the reservation are released."""
+    threads = getattr(authority, '_owner_threads', None)
+    if threads is None:
+        threads = authority._owner_threads = []
+    threads[:] = [*owner_threads(authority), thread]
+
+
+def untrack_owner_thread(authority, thread):
+    """Drop *thread* from the owner threads (one that never started)."""
+    threads = getattr(authority, '_owner_threads', [])
+    if thread in threads:
+        threads.remove(thread)
+
+
+def owner_threads(authority):
+    """The tracked owner threads that have not finished (one not yet started counts as running)."""
+    return [thread for thread in getattr(authority, '_owner_threads', ())
+            if thread.is_alive() or thread.ident is None]
+
+
 def stop_authority_work(authority):
+    authority._stopping = True
+    for live in list(getattr(authority, 'sessions', {}).values()):
+        lock = getattr(getattr(live, 'event_stream', None), 'lock', None)
+        with lock if lock is not None else nullcontext():
+            timer = getattr(live, 'pending_retry_timer', None)
+            if timer is not None:
+                timer.cancel()
+                live.pending_retry_timer = None
+            live.pending_retry_scheduled = False
+            live.pending_retry_dirty = False
+            live.pending_retry_pending = False
+            live.pending_retry_local_info = False
     from gateway.run_runtime import stop_authority_turns
     stop_authority_turns(authority, in_process=True)
     for _, holder in [*physical_workers(authority), *side_agents(authority)]:
@@ -225,8 +290,11 @@ async def join_authority_work(authority, timeout):
     try:
         while True:
             stop_authority_work(authority)
+            retry_tasks = [task for task in list(getattr(authority, '_pending_retry_tasks', ()))
+                           if not task.done()]
             if (not list(physical_workers(authority)) and not list(executing_sessions(authority))
-                    and not mutation_tasks(authority) and not side_agents(authority)):
+                    and not mutation_tasks(authority) and not side_agents(authority)
+                    and not owner_threads(authority) and not retry_tasks):
                 return
             if asyncio.get_running_loop().time() >= deadline:
                 raise TimeoutError('Profile workers did not stop; ownership retained')
