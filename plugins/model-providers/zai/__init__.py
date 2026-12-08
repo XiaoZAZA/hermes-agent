@@ -1,7 +1,7 @@
 """ZAI / GLM provider profile.
 
 GLM-4.5+ defaults to thinking ON, so ``reasoning_config`` is translated to
-``extra_body.thinking``; GLM-5.2/5.3 also take a native ``reasoning_effort``.
+``extra_body.thinking``; GLM-5.2/5.3/5.4 also take a native ``reasoning_effort``.
 """
 
 import re
@@ -13,7 +13,7 @@ from providers.base import ProviderProfile
 
 _GLM_VERSION_RE = re.compile(r"^glm-(\d+)(?:\.(\d+))?")
 # Alias spellings seen on relays (Fireworks ``glm-5p2``, ``zai-org-glm-5-2``…).
-_GLM_5_3_TOKENS = ("glm-5.3", "glm-5-3", "glm-5p3")
+_GLM_5_3_TOKENS = ("glm-5.3", "glm-5-3", "glm-5p3", "glm-5.4", "glm-5-4", "glm-5p4")
 _GLM_5_2_TOKENS = ("glm-5.2", "glm-5-2", "glm-5p2") + _GLM_5_3_TOKENS
 
 
@@ -29,7 +29,7 @@ def _has_token(model: str | None, tokens: tuple[str, ...]) -> bool:
 
 
 def _glm_5_2_reasoning_effort(reasoning_config: dict | None, *, model: str | None = None) -> str | None:
-    """Hermes effort -> GLM vocabulary (5.2: high/max; 5.3: low..max). Below-floor
+    """Hermes effort -> GLM vocabulary (5.2: high/max; 5.3/5.4: low..max). Below-floor
     efforts clamp to the floor; disabled/unset leaves the server default."""
     effort = re_.requested_effort(reasoning_config)
     if effort is None or effort == "none":

@@ -164,7 +164,16 @@ class TestZaiGLM53ReasoningEffort:
 
     @pytest.mark.parametrize(
         "model",
-        ["z-ai/glm-5.3", "glm-5-3", "glm-5p3", "zai-org-glm-5-3"],
+        [
+            "z-ai/glm-5.3",
+            "glm-5-3",
+            "glm-5p3",
+            "zai-org-glm-5-3",
+            "glm-5.4",
+            "z-ai/glm-5.4",
+            "glm-5-4",
+            "glm-5p4",
+        ],
     )
     def test_alias_spellings_get_graded_scale(self, zai_profile, model):
         _, top_level = zai_profile.build_api_kwargs_extras(
@@ -183,6 +192,25 @@ class TestZaiGLM53ReasoningEffort:
 
 
     @pytest.mark.parametrize(
+        ("effort", "expected"),
+        [
+            ("low", "low"),
+            ("medium", "medium"),
+            ("high", "high"),
+            ("max", "max"),
+            ("xhigh", "max"),
+            ("minimal", "low"),
+        ],
+    )
+    def test_glm_5_4_graded_efforts_pass_through(self, zai_profile, effort, expected):
+        extra_body, top_level = zai_profile.build_api_kwargs_extras(
+            reasoning_config={"enabled": True, "effort": effort},
+            model="glm-5.4",
+        )
+        assert extra_body == {"thinking": {"type": "enabled", "clear_thinking": False}}
+        assert top_level == {"reasoning_effort": expected}
+
+    @pytest.mark.parametrize(
         "model",
         [
             "glm-5.3",
@@ -191,6 +219,10 @@ class TestZaiGLM53ReasoningEffort:
             "z-ai/glm-5.3-flash",
             "glm-5-3",
             "glm-5p3",
+            "glm-5.4",
+            "z-ai/glm-5.4",
+            "glm-5-4",
+            "glm-5p4",
         ],
     )
     def test_disabled_becomes_enabled_plus_low(self, zai_profile, model):
