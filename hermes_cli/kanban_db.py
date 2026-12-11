@@ -3740,6 +3740,18 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
         )
         if cur.rowcount != 1:
             return False
+        # P0-D reconcile gate: when the breaker parked a card right after a crash/interrupted
+        # run, the dispatcher skips every redispatch until a ``reconciled`` event follows that
+        # run — so an unblock alone revived the card to ``ready`` and it sat there until a
+        # manual claim + reclaim. A deliberate unblock IS that review: stamp it here, once,
+        # for every caller (CLI, kanban tool, cron).
+        from hermes_cli.kanban_db_dispatch import _unreconciled_crashed_run_id
+        crashed_run_id = _unreconciled_crashed_run_id(conn, task_id)
+        if crashed_run_id is not None:
+            _append_event(
+                conn, task_id, "reconciled",
+                {"reason": "unblock", "crashed_run_id": crashed_run_id}, run_id=crashed_run_id,
+            )
         _append_event(
             conn, task_id, "unblocked",
             (
