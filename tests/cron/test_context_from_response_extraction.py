@@ -174,3 +174,49 @@ def test_truncated_outer_frame_cannot_promote_a_quoted_inner_frame(cron_env, mon
     prompt, injected = _inject_context_from(job, "Next task")
     assert injected and "OLDER COMPLETE ANSWER" in prompt
     assert "## Prompt" not in prompt
+
+
+def test_script_facts_stay_out_of_the_human_archive(cron_env, monkeypatch, cron_owner):
+    """The pre-run script's facts are model-only: the archive keeps a notice, not the JSON,
+    while the sent prompt, the Prompt Characters metric and the answer extraction stay intact."""
+    from cron.jobs import create_job, save_job_output
+    from cron.scheduler_prompt import _archive_answer, _inject_context_from
+
+    facts = '{"changed_active": [{"id": "t_demo", "title": "示例卡"}], "wakeAgent": true}'
+    monkeypatch.setattr("cron.scheduler_script._run_job_script", lambda *a, **k: (True, facts))
+    sent = {}
+    answer = "## 昨夜产出\n\n正文 MARKER-7\n"
+
+    class Agent:
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def run_conversation(self, prompt, *args, **kwargs):
+            sent["prompt"] = prompt
+            return {"final_response": answer, "completed": True, "failed": False}
+
+    monkeypatch.setattr(run_agent, "AIAgent", Agent)
+    monkeypatch.setattr("hermes_cli.runtime_provider.resolve_runtime_provider",
+                        lambda **kwargs: {"provider": "openai", "api_key": "fixture"})
+    job = create_job(prompt="晨报任务提示词", schedule="30 8 * * *",
+                     script="facts.py", context_from="self")
+    success, archive, final, error = cron.scheduler.run_job(job)
+    assert success, error
+
+    # The model still receives every character of the facts.
+    assert "## Script Output" in sent["prompt"]
+    assert facts in sent["prompt"]
+    # The human-readable archive does not.
+    assert "Script Output" not in archive
+    assert facts not in archive
+    assert "已省略——仅供模型使用" in archive
+    assert "**Prompt Omitted Characters:** " in archive
+    # The metric keeps counting the SENT prompt, not the redacted archive copy.
+    assert f"**Prompt Characters:** {len(sent['prompt'])}\n" in archive
+    assert _archive_answer(archive) == answer.strip()
+
+    # Continuity reads the answer back out of the redacted archive.
+    save_job_output(job["id"], archive)
+    prompt, injected = _inject_context_from(job, "Next task")
+    assert injected and "MARKER-7" in prompt
+    assert facts not in prompt

@@ -432,8 +432,11 @@ def _run_card_turn(agent, context, prompt, history, **author):
 
 
 def _run_task_turns(agent, frame, history, context):
-    from agent.skill_commands import build_preloaded_skills_prompt
-    skills, loaded, missing = build_preloaded_skills_prompt(context['skills'], task_id=agent.session_id)
+    from agent.skill_commands import build_preloaded_skills_prompt, resolve_auto_load_skills
+    from gateway.run import _load_gateway_config
+    excluded = set(resolve_auto_load_skills(_load_gateway_config()))
+    skills, loaded, missing = build_preloaded_skills_prompt(
+        context['skills'], task_id=agent.session_id, excluded_loaded_names=excluded)
     if missing and not loaded:
         raise ValueError('kanban_skills_unavailable')
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)

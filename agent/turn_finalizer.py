@@ -64,6 +64,14 @@ def _record_kanban_budget_exhausted(
         from hermes_cli import kanban_db_dispatch as _kbd
         _conn = _kbc.connect()
         try:
+            _lease_kwargs: dict[str, Any] = {}
+            _raw_run_id = os.environ.get("HERMES_KANBAN_RUN_ID", "").strip()
+            if _raw_run_id:
+                with suppress(ValueError):
+                    _lease_kwargs["expected_run_id"] = int(_raw_run_id)
+            _raw_claim_lock = os.environ.get("HERMES_KANBAN_CLAIM_LOCK", "").strip()
+            if _raw_claim_lock:
+                _lease_kwargs["expected_claim_lock"] = _raw_claim_lock
             _kbd._record_task_failure(
                 _conn,
                 kanban_task,
@@ -75,6 +83,7 @@ def _record_kanban_budget_exhausted(
                 release_claim=True,
                 end_run=True,
                 event_payload_extra={"budget_used": api_call_count, "budget_max": max_iterations},
+                **_lease_kwargs,
             )
         finally:
             with suppress(Exception):

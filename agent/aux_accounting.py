@@ -72,6 +72,20 @@ def reset_accounting_context(token) -> None:
         _accounting.set(None)
 
 
+def rebind_accounting_session(session_id: str) -> None:
+    """Point a live accounting context at ``session_id`` (a compression rotation's child).
+
+    The turn published the parent id, but the session row moved: a worker store's scope now
+    names the child and refuses every write for the parent (``permission_denied``), and an
+    owner's ``SessionDB`` would bill the child's aux calls to the ended parent. Same handles,
+    new id — no-ops outside a turn. The turn's own reset token still restores the pre-turn value.
+    """
+    ctx = _accounting.get()
+    if ctx is None or ctx[2] == session_id:
+        return
+    _accounting.set((ctx[0], ctx[1], session_id))
+
+
 def _pricing_api_key(base_url: Optional[str], serving: Optional[ServingCredential]) -> Optional[str]:
     """Key for the pricing lookup of *base_url* (a keyed endpoint's ``/models`` answers 401 without one).
 
@@ -118,10 +132,11 @@ def record_aux_usage(
     *provider*/*base_url* reflect the originally-resolved route. *serving* is the credential
     that served the call, for the pricing lookup only.
     """
+    ctx = _accounting.get()
+    session_id = ctx[2] if ctx else None
     try:
         if not task or task in _EXCLUDED_TASKS:
             return
-        ctx = _accounting.get()
         if ctx is None:
             return
         session_db, store, session_id = ctx
@@ -171,4 +186,10 @@ def record_aux_usage(
             reasoning_tokens=usage.reasoning_tokens, estimated_cost_usd=estimated_cost,
         )
     except Exception:
-        logger.debug("Aux usage recording failed (non-fatal)", exc_info=True)
+        # Non-fatal, but never silent: a DEBUG line hid every lost aux row (e.g. the worker
+        # store refusing the parent id after a compression rotation moved its scope).
+        logger.warning(
+            "Aux usage recording failed (non-fatal): session=%s task=%s model=%s",
+            session_id, task, getattr(response, "model", None) or "unknown",
+            exc_info=True,
+        )

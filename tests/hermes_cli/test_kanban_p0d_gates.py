@@ -198,6 +198,37 @@ class TestKanbanP0DGates(unittest.TestCase):
         ep2 = json.loads(evt2["payload"])
         self.assertNotIn("manual_settle", ep2)
 
+    def test_unblock_after_crashed_run_is_claimed_on_next_tick(self):
+        """Batch 0.4: crash -> breaker blocks -> operator unblocks => the very next tick claims.
+
+        The crash left the latest closed run ``crashed`` with no ``reconciled`` event; an
+        unblock used to revive the card to ``ready`` but leave the P0-D gate holding it in
+        ``needs_reconcile`` forever (t_bac070f8 / t_4d42d15e: manual claim + reclaim)."""
+        tid = kb.create_task(self.conn, title="crashed then unblocked", assignee="coding-assistant")
+        self.assertIsNotNone(kb.claim_task(self.conn, tid))
+        # detect_crashed_workers: close the run as crashed, park the card back (claim cleared),
+        # then count the failure until the breaker blocks it.
+        with kb.write_txn(self.conn):
+            run_id = kb._end_run(self.conn, tid, outcome="crashed", status="crashed", error="boom")
+            kb._append_event(self.conn, tid, "crashed", {"error": "boom"}, run_id=run_id)
+            self.conn.execute(
+                "UPDATE tasks SET status = 'ready', claim_lock = NULL, claim_expires = NULL, "
+                "worker_pid = NULL WHERE id = ?", (tid,))
+        self.assertTrue(kbd._record_task_failure(
+            self.conn, tid, error="boom", outcome="crashed",
+            force_trip=True, release_claim=False, end_run=False))
+        self.assertEqual(kb.get_task(self.conn, tid).status, "blocked")
+
+        self.assertTrue(kb.unblock_task(self.conn, tid))
+        self.assertIsNotNone(kb.get_task(self.conn, tid))
+        self.assertEqual(kb.get_task(self.conn, tid).status, "ready")
+        spawned: list[str] = []
+        r = self._dispatch_once(spawned)
+        self.assertEqual(spawned, [tid], f"unblocked card must be claimed by the next tick: {r}")
+        self.assertEqual(r.respawn_guarded, [])
+        self.assertEqual(self.conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (tid,)).fetchone()[0], "running")
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

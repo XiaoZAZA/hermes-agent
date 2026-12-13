@@ -349,7 +349,7 @@ def _existing_task(kb, conn, tid: str):
 
 
 def _ok(**fields: Any) -> str:
-    return json.dumps({"ok": True, **fields})
+    return json.dumps({"ok": True, **fields}, ensure_ascii=False)
 
 
 def _ok_landed(kb, conn, tid: str, default_status: str, **extra: Any) -> str:
@@ -690,7 +690,7 @@ def inject_new_comments_from_env(agent: Any) -> bool:
 
 @_kanban_handler("kanban_show")
 def _handle_show(args: dict, **kw) -> str:
-    """Full task state: row, parents, children, comments, runs, last 50 events."""
+    """Full task state: row, parents, children, comments, runs, last 10 events."""
     tid = _default_task_id(args.get("task_id"))
     if not tid:
         # No dispatcher task in scope and no explicit id: the caller asked "what
@@ -702,7 +702,7 @@ def _handle_show(args: dict, **kw) -> str:
                 "No dispatcher-assigned task in this session, so there is no "
                 "task to show by default. Call kanban_list to see task ids on "
                 "the board, then kanban_show(task_id=<id>) for full state."),
-        })
+        }, ensure_ascii=False)
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
         return json.dumps({
@@ -715,10 +715,10 @@ def _handle_show(args: dict, **kw) -> str:
             "children": kb.child_ids(conn, tid),
             "comments": [_fields(c, _COMMENT_FIELDS) for c in kb.list_comments(conn, tid)],
             # Capped; full log via CLI.
-            "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-50:]],
+            "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-10:]],
             "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
             # Same string build_worker_context hands the dispatcher at spawn time.
-            "worker_context": kb.build_worker_context(conn, tid)})
+            "worker_context": kb.build_worker_context(conn, tid)}, ensure_ascii=False)
 
 
 @_kanban_handler("kanban_list")
@@ -748,7 +748,7 @@ def _handle_list(args: dict, **kw) -> str:
             "count": len(tasks), "limit": limit, "truncated": truncated,
             "next_limit": (min(limit * 2, KANBAN_LIST_MAX_LIMIT)
                            if truncated and limit < KANBAN_LIST_MAX_LIMIT else None),
-            "promoted": promoted})
+            "promoted": promoted}, ensure_ascii=False)
 
 
 @_kanban_handler("kanban_complete")
@@ -1103,7 +1103,7 @@ def _handle_attachments(args: dict, **kw) -> str:
         return json.dumps({
             "ok": True, "task_id": tid,
             "attachments": [
-                _fields(a, _ATTACHMENT_FIELDS) for a in kb.list_attachments(conn, tid)]})
+                _fields(a, _ATTACHMENT_FIELDS) for a in kb.list_attachments(conn, tid)]}, ensure_ascii=False)
 
 
 def _persisted_session_id(session_id: Optional[str]) -> Optional[str]:

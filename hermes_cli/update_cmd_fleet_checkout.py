@@ -39,9 +39,8 @@ def checkout_contains(sha: str) -> bool:
         result = run_git(
             ["git"], ["merge-base", "--is-ancestor", sha, "HEAD"],
             cwd=_m().PROJECT_ROOT, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=10,
-            # A SHA this checkout lacks is not contained; asking the promisor remote for it would
-            # download that commit's entire history (on-demand fetches send no "have" lines).
-            env={**noninteractive_git_env(), **NO_LAZY_FETCH_ENV},
+            # Keep the ancestry probe offline even on Git versions that ignore GIT_NO_LAZY_FETCH.
+            env={**noninteractive_git_env(), **NO_LAZY_FETCH_ENV, "GIT_ALLOW_PROTOCOL": ""},
         )
         return result.returncode == 0
     except Exception as exc:

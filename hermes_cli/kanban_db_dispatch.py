@@ -1469,6 +1469,8 @@ def _record_task_failure(
     end_run: bool = False,
     event_payload_extra: Optional[dict] = None,
     infrastructure: bool = False,
+    expected_run_id: int | None = None,
+    expected_claim_lock: str | None = None,
 ) -> bool:
     """Record a non-success outcome and maybe trip the circuit breaker; every
     non-success path funnels through here so ``consecutive_failures`` stays
@@ -1493,11 +1495,19 @@ def _record_task_failure(
     error = error[:500]
     with _kb.write_txn(conn):
         row = conn.execute(
-            "SELECT consecutive_failures, status, max_retries, current_run_id "
+            "SELECT consecutive_failures, status, max_retries, current_run_id, claim_lock "
             "FROM tasks WHERE id = ?", (task_id,),
         ).fetchone()
         if row is None:
             return False
+        # Lease guard prevents a stale worker process from clobbering a task that
+        # already transitioned out of running or was reclaimed by a newer run.
+        if expected_run_id is not None:
+            if row["status"] != "running" or row["current_run_id"] != expected_run_id:
+                return False
+        if expected_claim_lock:
+            if row["status"] != "running" or row["claim_lock"] != expected_claim_lock:
+                return False
         retry_status = (
             _kb._retry_status_for_run(conn, task_id, row["current_run_id"])
             if release_claim

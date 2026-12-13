@@ -42,6 +42,22 @@ def _prepend_context_block(prompt: str, heading: str, intro: str, body: str) -> 
     return f"## {heading}\n{intro}\n\n```\n{body}\n```\n\n{prompt}"
 
 
+# The pre-run script's fenced facts are model-only: a human reading the archive gets a notice.
+_SCRIPT_OUTPUT_BLOCK_RE = re.compile(r"(?m)^## Script Output\n[^\n]*\n\n```\n(?P<body>.*?)\n```", re.S)
+_SCRIPT_OMITTED_NOTICE = "（预跑脚本事实包 {chars:,} 字符，已省略——仅供模型使用）"
+
+
+def _archive_prompt(prompt: str) -> tuple[str, int]:
+    """Archive copy of a sent prompt: each ``## Script Output`` block becomes a one-line notice.
+    Returns ``(archive_prompt, omitted)`` — ``omitted`` is the net character delta, which the
+    writer stamps so the length-framed reader still lands on the response boundary. The prompt
+    actually sent to the model is never modified. No script block → ``(prompt, 0)``.
+    """
+    archived = _SCRIPT_OUTPUT_BLOCK_RE.sub(
+        lambda m: _SCRIPT_OMITTED_NOTICE.format(chars=len(m.group("body"))), prompt)
+    return archived, len(prompt) - len(archived)
+
+
 def _job_skill_names(job: dict) -> list[str]:
     """Normalized skill names from ``skills`` (list or str) or the legacy singular ``skill``."""
     skills = job.get("skills")
@@ -70,13 +86,17 @@ _UPSTREAM_CONTEXT_INTRO = (
 # because this module binds ``_sched`` only at import tail, so module-level
 # patterns cannot be built from scheduler attributes without an import cycle.
 _PROMPT_FRAME = "**Prompt Characters:** "
+# Redacted archives (see ``_archive_prompt``) stamp how many characters the archive copy dropped,
+# so the frame above can keep counting the prompt that was actually SENT.
+_PROMPT_OMITTED_FRAME = "**Prompt Omitted Characters:** "
 _RESPONSE_FRAME = "**Response Characters:** "
 _PROMPT_HEADING = "## Prompt\n\n"
 _RESPONSE_HEADING = "## Response\n\n"
 _PROMPT_SEPARATOR = "\n\n"  # writer's blank line after the prompt body
 _RESPONSE_TERMINATOR = "\n"  # writer's trailing newline after the response body
 _PROMPT_FRAME_RE = re.compile(
-    rf"(?m)^{re.escape(_PROMPT_FRAME)}(\d+)\n{re.escape(_PROMPT_HEADING)}")
+    rf"(?m)^{re.escape(_PROMPT_FRAME)}(\d+)\n"
+    rf"(?:{re.escape(_PROMPT_OMITTED_FRAME)}(\d+)\n)?{re.escape(_PROMPT_HEADING)}")
 _RESPONSE_FRAME_RE = re.compile(
     rf"(?m)^{re.escape(_RESPONSE_FRAME)}(\d+)\n{re.escape(_RESPONSE_HEADING)}")
 
@@ -112,7 +132,9 @@ def _archive_answer(archive: str) -> str | None:
     prompt_frame = _PROMPT_FRAME_RE.search(archive)
     if (prompt_frame is not None
             and archive.find(_PROMPT_HEADING) == prompt_frame.end() - len(_PROMPT_HEADING)):
-        response_start = prompt_frame.end() + int(prompt_frame.group(1)) + len(_PROMPT_SEPARATOR)
+        # The stamp counts the SENT prompt; a redacted archive copy is shorter by the stamped delta.
+        response_start = (prompt_frame.end() + int(prompt_frame.group(1))
+                          - int(prompt_frame.group(2) or 0) + len(_PROMPT_SEPARATOR))
         frame = _RESPONSE_FRAME_RE.match(archive, response_start)
         tail = archive[frame.end():] if frame is not None else ""
         # A missing or truncated writer-owned boundary is unusable.

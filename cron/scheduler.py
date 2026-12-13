@@ -2084,7 +2084,15 @@ def _normalize_newlines(text: str) -> str:
 
 
 def _run_doc_header(job: dict, title: str, job_id: str, prompt: str, *, prompt_stamp: str = "") -> str:
-    """Header of the persisted run document (title, ids, schedule, prompt)."""
+    """Header of the persisted run document (title, ids, schedule, prompt).
+
+    The archive is the human-readable copy, so the pre-run script's fenced facts (model-only)
+    become a one-line notice. ``prompt_stamp`` keeps counting the prompt that was SENT; the
+    redacted character count rides beside it so the length-framed reader still finds the response.
+    """
+    prompt, omitted = _archive_prompt(prompt)
+    if omitted and prompt_stamp:
+        prompt_stamp += f"{_PROMPT_OMITTED_FRAME}{omitted}\n"
     return (
         f"# Cron Job: {title}\n\n"
         f"**Job ID:** {job_id}\n"
@@ -4228,9 +4236,9 @@ from cron.scheduler_script import (
     _get_session_db_timeout, _run_job_script_with_claim_heartbeat, _start_heartbeat_thread,
 )
 from cron.scheduler_prompt import (
-    _PROMPT_FRAME, _PROMPT_HEADING, _PROMPT_SEPARATOR, _RESPONSE_FRAME, _RESPONSE_HEADING,
-    _RESPONSE_TERMINATOR, _block_and_pause_job, _build_job_prompt, _guard_job_credential_exfil,
-    _job_doc_header, _parse_wake_gate,
+    _PROMPT_FRAME, _PROMPT_HEADING, _PROMPT_OMITTED_FRAME, _PROMPT_SEPARATOR, _RESPONSE_FRAME,
+    _RESPONSE_HEADING, _RESPONSE_TERMINATOR, _archive_prompt, _block_and_pause_job,
+    _build_job_prompt, _guard_job_credential_exfil, _job_doc_header, _parse_wake_gate,
 )
 from cron.scheduler_preflight import (
     BLOCKED_CONFIG_MARKER, BLOCKED_CONFIG_SILENT_MARKER, _cron_preflight_enabled,

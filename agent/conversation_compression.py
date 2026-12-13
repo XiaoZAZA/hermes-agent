@@ -1474,7 +1474,8 @@ def _mark_compression_blocked_transient(agent: Any, compressor: Any, reason: str
 
 
 def _rebind_session_context(session_id: str) -> None:
-    """Point the worker thread's session ContextVar and log context at ``session_id``."""
+    """Point the worker thread's session ContextVar, log context and aux-accounting context
+    at ``session_id`` (a compression rotation's child)."""
     try:
         from gateway.session_context import set_current_session_id
         set_current_session_id(session_id)
@@ -1483,6 +1484,11 @@ def _rebind_session_context(session_id: str) -> None:
     with contextlib.suppress(Exception):
         from hermes_logging import set_session_context
         set_session_context(session_id)
+    # The turn's accounting ContextVar still names the parent; the store's scope already moved
+    # to the child, so aux usage would be refused (worker) or billed to the ended parent.
+    with contextlib.suppress(Exception):
+        from agent.aux_accounting import rebind_accounting_session
+        rebind_accounting_session(session_id)
 
 
 def context_engine_persistence(hook, persistence):

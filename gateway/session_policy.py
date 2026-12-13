@@ -859,8 +859,11 @@ def render_launch_skills(params, session_id):
     skills = launch_skills(params)
     if not skills:
         return None
-    from agent.skill_commands import build_preloaded_skills_prompt, format_missing_skills
-    prompt, loaded, missing = build_preloaded_skills_prompt(skills, task_id=session_id)
+    from agent.skill_commands import build_preloaded_skills_prompt, format_missing_skills, resolve_auto_load_skills
+    from gateway.run import _load_gateway_config
+    excluded = set(resolve_auto_load_skills(_load_gateway_config()))
+    prompt, loaded, missing = build_preloaded_skills_prompt(
+        skills, task_id=session_id, excluded_loaded_names=excluded)
     if not loaded:
         raise AuthorityRefusal('unknown_skill')
     if missing:
