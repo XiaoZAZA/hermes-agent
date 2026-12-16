@@ -216,6 +216,14 @@ marker_canonical() { # pid started ct-text [delegate-pid delegate-ct] -> body, r
 }
 
 # ── A7: the sidecar kernel lock ──────────────────────────────────────────────
+marker_perl() {
+  if [ -x /usr/bin/uname ] && [ "$(/usr/bin/uname -s)" = Darwin ]; then
+    /usr/bin/perl "$@"
+  else
+    perl "$@"
+  fi
+}
+
 marker_lock_tool() {
   if [ -z "$MARKER_LOCK_TOOL" ]; then
     if command -v flock >/dev/null 2>&1; then MARKER_LOCK_TOOL=flock
@@ -231,7 +239,7 @@ fd_flock() { # fd wait-seconds -> 0 iff an exclusive flock is now held on that f
   case "$MARKER_LOCK_TOOL" in
     flock) if [ "$2" -gt 0 ]; then flock -x -w "$2" "$1"; else flock -x -n "$1"; fi ;;
     perl)
-      perl -MFcntl=:flock -e '
+      marker_perl -MFcntl=:flock -e '
         open(my $f, "+<&=", $ARGV[0]) or open($f, "<&=", $ARGV[0]) or exit 2;
         my $tries = $ARGV[1] * 10;
         for (my $i = 0; ; $i++) {
@@ -561,7 +569,7 @@ checkout_lock_held() { # 0 iff some process holds the checkout kernel lock right
   fi
   case "$tool" in
     perl)
-      perl -MFcntl=:flock -e '
+      marker_perl -MFcntl=:flock -e '
         open(my $f, "<", $ARGV[0]) or exit($!{ENOENT} ? 3 : 2);
         flock($f, LOCK_EX | LOCK_NB) or exit 1;
         flock($f, LOCK_UN); exit 0' "$path"; rc=$? ;;
