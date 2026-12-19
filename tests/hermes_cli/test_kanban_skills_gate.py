@@ -1,6 +1,8 @@
 """A card pinning skills its assignee's profile lacks is refused at create time and parked, not
 crashed, at dispatch (t_46099a95: ``kanban_skills_unavailable`` burned the dispatcher's retries)."""
 import json
+import sys
+import types
 
 from gateway import session_kanban
 from hermes_cli import kanban_db as kb
@@ -45,6 +47,12 @@ def _claimed_card(skills):
     return path, task_id, context
 
 
+def _no_gateway_bootstrap(monkeypatch):
+    # Importing gateway.run runs hermes_bootstrap, which reads the payload manifest above the
+    # checkout root: absent in a worktree, but the REAL home when the checkout is ~/.hermes/hermes-agent.
+    monkeypatch.setitem(sys.modules, "gateway.run", types.SimpleNamespace(_load_gateway_config=dict))
+
+
 def _row(path, task_id):
     with connect_closing(path) as conn:
         row = conn.execute("SELECT status, block_kind FROM tasks WHERE id = ?", (task_id,)).fetchone()
@@ -78,6 +86,7 @@ def test_create_passes_unverified_when_the_assignee_home_cannot_be_resolved(tmp_
 def test_all_pinned_skills_missing_parks_the_card_instead_of_raising(tmp_path, monkeypatch):
     _isolated(tmp_path, monkeypatch)
     path, task_id, context = _claimed_card(["docx"])
+    _no_gateway_bootstrap(monkeypatch)
     monkeypatch.setattr("agent.skill_commands.build_preloaded_skills_prompt",
                         lambda *a, **k: ("", [], ["docx"]))
     agent = _Agent()
@@ -96,6 +105,7 @@ def test_all_pinned_skills_missing_parks_the_card_instead_of_raising(tmp_path, m
 def test_partially_missing_skills_still_run_and_say_what_was_skipped(tmp_path, monkeypatch):
     _isolated(tmp_path, monkeypatch)
     path, task_id, context = _claimed_card(["real-skill", "docx"])
+    _no_gateway_bootstrap(monkeypatch)
     monkeypatch.setattr("agent.skill_commands.build_preloaded_skills_prompt",
                         lambda *a, **k: ("", ["real-skill"], ["docx"]))
     agent = _Agent()
