@@ -431,6 +431,28 @@ def _run_card_turn(agent, context, prompt, history, **author):
     return result
 
 
+def _block_uninstalled_skills(context, missing):
+    """Every pinned skill is missing in this profile, so no model turn can do the work; park the
+    card for a person (``needs_input``) instead of crashing, which burned the dispatcher's
+    retries. Returns the result that ends the run."""
+    reason = f'卡钉的 skill 在 assignee profile 未安装：{", ".join(missing)}；改卡或改派后 unblock'
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(Path(context['db'])) as conn:
+        kb.block_task(conn, context['task_id'], reason=reason, kind='needs_input',
+                      expected_run_id=context['run_id'])
+    return {'final_response': reason}
+
+
+def _comment_skipped_skills(context, missing):
+    """Some pinned skills are missing: the card says which before the turn runs on without them."""
+    from hermes_cli import kanban_db as kb
+    from hermes_cli.kanban_db_connect import connect_closing
+    with connect_closing(Path(context['db'])) as conn:
+        kb.add_comment(conn, context['task_id'], str(KANBAN_TURN_AUTHOR['name']),
+                       f'skills skipped: {", ".join(missing)}')
+
+
 def _run_task_turns(agent, frame, history, context):
     from agent.skill_commands import build_preloaded_skills_prompt, resolve_auto_load_skills
     from gateway.run import _load_gateway_config
@@ -438,7 +460,9 @@ def _run_task_turns(agent, frame, history, context):
     skills, loaded, missing = build_preloaded_skills_prompt(
         context['skills'], task_id=agent.session_id, excluded_loaded_names=excluded)
     if missing and not loaded:
-        raise ValueError('kanban_skills_unavailable')
+        return _block_uninstalled_skills(context, missing)
+    if missing:
+        _comment_skipped_skills(context, missing)
     prompt = '\n\n'.join(p for p in (skills, context['context'], frame['text']) if p)
     result = _run_card_turn(agent, context, prompt, history, turn_author=KANBAN_TURN_AUTHOR)
 

@@ -389,6 +389,43 @@ def _coerce_str_list(value: Any, name: str, what: str, *, strip: bool = False):
     return value
 
 
+def _close_skill_names(name: str, available: list[str]) -> list[str]:
+    """Installed names closest to an uninstalled one (top 5): those it prefixes, then those
+    containing it."""
+    low = name.lower()
+    return ([a for a in available if a.lower().startswith(low)]
+            + [a for a in available if low in a.lower() and not a.lower().startswith(low)])[:5]
+
+
+def _verify_pinned_skills(assignee: Any, skills: Optional[list]) -> dict:
+    """Refuse ``skills`` the *assignee's* profile home does not install (``_Reject`` names each
+    one and the close installed names). Extra fields for the success payload: empty when every
+    name is installed, ``{"skills_unverified": True}`` when the assignee's directory cannot be
+    resolved, which is no reason to refuse."""
+    if not skills:
+        return {}
+    try:
+        # Same resolution the dispatcher uses for the assignee's home (a missing profile raises).
+        from hermes_cli.profiles import normalize_profile_name, resolve_profile_env  # health: allow PLC0415 -- tool discovery imports this file
+        from agent.runtime_scope import bind_profile_scope  # health: allow PLC0415 -- tool discovery imports this file
+        from agent.skill_commands import build_preloaded_skills_prompt, get_interactive_skill_commands  # health: allow PLC0415 -- tool discovery imports this file
+        home = resolve_profile_env(normalize_profile_name(str(assignee)))
+        with bind_profile_scope(home, hydrate_secrets=False):
+            missing = build_preloaded_skills_prompt(list(skills))[2]
+            available = [name.lstrip('/') for name in get_interactive_skill_commands()]
+    except Exception:
+        logger.debug("kanban_create: pinned skills of assignee %r left unverified", assignee, exc_info=True)
+        return {"skills_unverified": True}
+    if not missing:
+        return {}
+    listed = []
+    for name in missing:
+        close = _close_skill_names(name, available)
+        listed.append(f"{name} (did you mean: {', '.join(close)})" if close else name)
+    raise _Reject(f"skills not installed in assignee profile {assignee!r}: {', '.join(listed)}. "
+                  "Install them in that profile or pin names it has. Nothing changed.")
+
+
 def _require_dict_metadata(metadata: Any) -> None:
     _check(metadata is None or isinstance(metadata, dict),
            f"metadata must be an object/dict, got {type(metadata).__name__}")
@@ -1145,6 +1182,7 @@ def _handle_create(args: dict, **kw) -> str:
     model_override, provider_override = args.get("model"), args.get("provider")
     _check(model_override or not provider_override, "'provider' requires 'model' to be set as well")
     parents = _coerce_str_list(args.get("parents") or [], "parents", "task ids")
+    unverified = _verify_pinned_skills(assignee, skills)
     with _board(args.get("board")) as (kb, conn):
         from gateway.session_context import get_session_env
         from agent.subagents.background import _current_origin_session_id
@@ -1189,7 +1227,7 @@ def _handle_create(args: dict, **kw) -> str:
         wait = [e for e in kb.list_events(conn, new_tid) if e.kind == "dependency_wait"]
         gate = {"gated": True, "gated_by": wait[-1].payload["parent"]} if wait else {"gated": False}
         return _ok(task_id=new_tid, **landed, **gate,
-                   subscribed=_maybe_auto_subscribe(conn, new_tid))
+                   subscribed=_maybe_auto_subscribe(conn, new_tid), **unverified)
 
 
 def _live_tui_session_key(session_key: str, profile: Optional[str]) -> str:
