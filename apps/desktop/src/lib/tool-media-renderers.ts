@@ -1,6 +1,7 @@
 import type { ReactNode } from 'react'
 
 import type { MediaKind } from '@/lib/media'
+import { fileExtension } from '@/lib/preview-file-target'
 
 /**
  * TOOL MEDIA RENDERERS — a plugin draws the media ITS OWN tools produced.
@@ -10,11 +11,13 @@ import type { MediaKind } from '@/lib/media'
  * tool registered a renderer for the tool's name, its component replaces the
  * built-in player; every other file (core voice replies, other plugins' and
  * core tools' output, user uploads, paths no tool in the turn produced) keeps
- * the built-in player.
+ * the built-in player, with one exception: a path no tool produced goes to the
+ * first renderer whose `accepts` lists its extension, handed only the path.
  *
  * Ownership is provenance, never file type or name: the backend reports which
  * tools each installed package's own code registered (`plugins.manage list` →
- * `tools`), and a claim on any other tool is refused.
+ * `tools`), and a claim on any other tool is refused. `accepts` is the
+ * file-type fallback for a file without that provenance; it never rivals it.
  */
 
 export const TOOL_MEDIA_RENDERER_AREA = 'transcript.toolMedia'
@@ -57,6 +60,12 @@ export interface ToolMediaRendererContribution {
   tools: readonly string[]
   /** Mounted inside an error boundary whose fallback is the built-in player. */
   render: (props: ToolMediaRendererProps) => ReactNode
+  /** File extensions (lower-case, no dot) this renderer also draws when NO
+   *  tool in the turn produced the file: the first claim listing the path's
+   *  extension is served, with `toolName` and `toolCallId` empty, `args` the
+   *  path, no `result`, and the built-in player as `fallback`. A file a tool
+   *  produced stays with `tools` and ownership, which never consults this. */
+  accepts?: readonly string[]
 }
 
 /** The exact tool names one package's own code registered (native tools and
@@ -413,6 +422,27 @@ export function resolveToolMediaClaim<C extends ToolMediaClaim>(
     }
 
     onRefused?.(claim, toolName)
+  }
+
+  return null
+}
+
+/** The first claim whose `accepts` lists `path`'s extension: the renderer for
+ *  a file NO tool in the turn produced. A path without an extension (`deck`,
+ *  `.bashrc`, `deck.`) is never accepted, not even by an empty-string entry. */
+export function acceptsClaim<C extends ToolMediaClaim>(claims: readonly C[], path: string): C | null {
+  const extension = fileExtension(path).slice(1)
+
+  if (!extension) {
+    return null
+  }
+
+  for (const claim of claims) {
+    const data = claim.data as Partial<ToolMediaRendererContribution> | undefined
+
+    if (typeof data?.render === 'function' && Array.isArray(data.accepts) && data.accepts.includes(extension)) {
+      return claim
+    }
   }
 
   return null

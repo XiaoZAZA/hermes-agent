@@ -9,6 +9,7 @@ import { type Contribution, useContributions } from '@/contrib'
 import { $pluginRecords } from '@/contrib/plugins-store'
 import { mediaKind, mediaMime, mediaName, resolveMediaDisplaySrc, resolveMediaPlaybackSrc } from '@/lib/media'
 import {
+  acceptsClaim,
   claimPatternMatches,
   effectiveToolCall,
   findProducingToolCall,
@@ -35,7 +36,9 @@ import {
  * renderer registered this is a pass-through (no subscriptions); otherwise it
  * finds the tool call in this turn that produced the path and, when the plugin
  * that OWNS that tool claims it, mounts the plugin's component with the
- * built-in player as both its `fallback` prop and its error fallback.
+ * built-in player as both its `fallback` prop and its error fallback. A file
+ * no tool produced goes the same way to the first renderer whose `accepts`
+ * lists its extension.
  */
 
 const warned = new Set<string>()
@@ -137,7 +140,25 @@ const ClaimedToolMediaSlot: FC<{ children: ReactNode; claims: readonly Contribut
   }, [unowned, sessionId, entry])
 
   if (!claim || !producer?.toolName) {
-    return <>{children}</>
+    // No tool produced the file: the first renderer whose `accepts` lists the
+    // file's extension draws it, with only the path to go on.
+    const accepted = producer === null ? acceptsClaim(claims, path) : null
+
+    if (!accepted) {
+      return <>{children}</>
+    }
+
+    return (
+      <ErrorBoundary fallback={() => children} label={`contrib:${accepted.id}`}>
+        <ToolMediaLeaf
+          contribution={accepted}
+          fallback={children}
+          path={path}
+          producer={{ args: { path } }}
+          sessionId={sessionId}
+        />
+      </ErrorBoundary>
+    )
   }
 
   return (

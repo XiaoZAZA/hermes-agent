@@ -17,10 +17,12 @@ import { MarkdownText, MessageTextContent } from './markdown-text'
 import { createdAt, stubThreadEnvironment, ThreadRuntime, userMessage } from './test-utils'
 
 // A real transcript: one turn where the probe plugin's tool and core TTS each
-// produced an audio file, and the reply delivers both with MEDIA: lines.
+// produced an audio file, and the reply delivers both with MEDIA: lines — and
+// a deck no tool (or the user) named, which the agent wrote itself.
 const SFX_PATH = '/home/u/.hermes/cache/generated/audio/boom.mp3'
 const TTS_PATH = '/home/u/.hermes/cache/audio/tts_reply.ogg'
 const UPLOAD_PATH = '/home/u/Music/upload.mp3'
+const DECK_PATH = '/home/u/out/deck.pptx'
 
 function turn(bridged = false): ThreadMessage[] {
   const sfxCall = bridged
@@ -58,7 +60,9 @@ function turn(bridged = false): ThreadMessage[] {
         },
         {
           type: 'text',
-          text: renderMediaTags(`Here:\n\nMEDIA:${SFX_PATH}\n\nMEDIA:${TTS_PATH}\n\nMEDIA:${UPLOAD_PATH}`)
+          text: renderMediaTags(
+            `Here:\n\nMEDIA:${SFX_PATH}\n\nMEDIA:${TTS_PATH}\n\nMEDIA:${UPLOAD_PATH}\n\nMEDIA:${DECK_PATH}`
+          )
         }
       ],
       status: { type: 'complete', reason: 'stop' },
@@ -86,13 +90,19 @@ function renderTurn(bridged = false) {
 
 const seen: ToolMediaRendererProps[] = []
 
-function claim(pluginId: string, tools: string[], render?: ToolMediaRendererContribution['render']) {
+function claim(
+  pluginId: string,
+  tools: string[],
+  render?: ToolMediaRendererContribution['render'],
+  accepts?: string[]
+) {
   return registry.register({
     id: `${pluginId}:media`,
     area: TOOL_MEDIA_RENDERER_AREA,
     source: `plugin:${pluginId}`,
     data: {
       tools,
+      accepts,
       render:
         render ??
         (props => {
@@ -213,5 +223,63 @@ describe('tool media renderers', () => {
 
     await waitFor(() => expect(container.querySelector('audio[controls]')).not.toBeNull())
     expect(screen.queryByTestId('card-sfx')).toBeNull()
+  })
+
+  it('hands a file no tool produced to the first renderer whose accepts lists its extension', async () => {
+    disposers.push(claim('decks', [], undefined, ['pptx']))
+    const { container } = renderTurn()
+
+    await waitFor(() => expect(screen.getByTestId('card-decks').textContent).toBe('deck.pptx'))
+    expect(container.querySelector(`span[title="${DECK_PATH}"]`)).toBeNull()
+    // The plugin claims no tool and accepts no audio: all three keep their built-in players.
+    expect(container.querySelectorAll('audio[controls]')).toHaveLength(3)
+
+    // Only the path is known: there is no producing call to report.
+    const props = seen.at(-1)!
+    expect(props.toolName).toBe('')
+    expect(props.toolCallId).toBe('')
+    expect(props.args).toEqual({ path: DECK_PATH })
+    expect(props.result).toBeUndefined()
+    expect(props.file.path).toBe(DECK_PATH)
+    expect(props.fallback).toBeTruthy()
+  })
+
+  it('keeps the built-in file card when no accepts lists the file’s extension', async () => {
+    disposers.push(claim('docs', [], undefined, ['docx']))
+    const { container } = renderTurn()
+
+    await waitFor(() => expect(container.querySelectorAll('audio[controls]')).toHaveLength(3))
+    expect(container.querySelector(`span[title="${DECK_PATH}"]`)).not.toBeNull()
+    expect(screen.queryByTestId('card-docs')).toBeNull()
+  })
+
+  it('falls back to the built-in file card when an accepts renderer throws', async () => {
+    disposers.push(
+      claim(
+        'decks',
+        [],
+        () => {
+          throw new Error('boom')
+        },
+        ['pptx']
+      )
+    )
+    const error = vi.spyOn(console, 'error').mockImplementation(() => {})
+    const { container } = renderTurn()
+
+    // The renderer ran (and threw); it never skipped the file.
+    await waitFor(() => expect(error).toHaveBeenCalled())
+    expect(container.querySelector(`span[title="${DECK_PATH}"]`)).not.toBeNull()
+    expect(screen.queryByTestId('card-decks')).toBeNull()
+  })
+
+  it('never hands accepts a file a tool produced: that file stays with the tools and ownership rules', async () => {
+    // text_to_speech produced the .ogg; a renderer accepting .ogg still draws nothing.
+    disposers.push(claim('decks', [], undefined, ['ogg']))
+    const { container } = renderTurn()
+
+    await waitFor(() => expect(container.querySelectorAll('audio[controls]')).toHaveLength(3))
+    expect(screen.queryByTestId('card-decks')).toBeNull()
+    expect(container.querySelector(`span[title="${DECK_PATH}"]`)).not.toBeNull()
   })
 })

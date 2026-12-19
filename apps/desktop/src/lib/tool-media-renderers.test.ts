@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from 'vitest'
 
 import {
+  acceptsClaim,
   claimPatternOwned,
   effectiveToolCall,
   findProducingToolCall,
@@ -190,5 +191,42 @@ describe('ownership', () => {
     // Another package's tool is never served through meshy's wildcard.
     expect(resolveToolMediaClaim(claims, 'mcp__meshy__x__gen', { owners, packageOf })).toBeNull()
     expect(refusedClaimPatterns(claims, owners, packageOf).map(r => r.claim.id)).toEqual(['thief:x', 'solo:x'])
+  })
+})
+
+describe('acceptsClaim', () => {
+  const render = () => null
+  const decks = { id: 'decks:x', source: 'plugin:decks', data: { tools: ['decks_make'], accepts: ['pptx'], render } }
+
+  it('returns the first claim whose accepts lists the path’s extension, whatever its case or separators', () => {
+    const docs = { id: 'docs:x', source: 'plugin:docs', data: { tools: ['docs_make'], accepts: ['docx'], render } }
+    const alsoDecks = { ...decks, id: 'also:x', source: 'plugin:also' }
+
+    expect(acceptsClaim([docs, decks], '/out/deck.pptx')?.id).toBe('decks:x')
+    // Case-insensitive, and a Windows path reads the same.
+    expect(acceptsClaim([decks], '/out/Deck.PPTX')?.id).toBe('decks:x')
+    expect(acceptsClaim([decks], 'C:\\out\\deck.pptx')?.id).toBe('decks:x')
+    // Several list it: the first in array order.
+    expect(acceptsClaim([alsoDecks, decks], '/out/deck.pptx')?.id).toBe('also:x')
+    // Nothing lists this extension.
+    expect(acceptsClaim([docs], '/out/deck.pptx')).toBeNull()
+    expect(acceptsClaim([], '/out/deck.pptx')).toBeNull()
+  })
+
+  it('never accepts a path without an extension, not even for a claim listing the empty string', () => {
+    const loose = { ...decks, data: { tools: ['decks_make'], accepts: ['', 'pptx'], render } }
+
+    for (const path of ['/out/deck', '/out/.bashrc', '/out/deck.']) {
+      expect(acceptsClaim([loose], path)).toBeNull()
+    }
+  })
+
+  it('skips a claim without accepts or whose render is not a function', () => {
+    const plain = { id: 'plain:x', source: 'plugin:plain', data: { tools: ['plain_make'], render } }
+    const broken = { ...decks, id: 'broken:x', data: { accepts: ['pptx'], render: 'div' } }
+
+    expect(acceptsClaim([plain], '/out/deck.pptx')).toBeNull()
+    expect(acceptsClaim([broken], '/out/deck.pptx')).toBeNull()
+    expect(acceptsClaim([plain, broken, decks], '/out/deck.pptx')?.id).toBe('decks:x')
   })
 })
