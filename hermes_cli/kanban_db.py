@@ -1052,6 +1052,11 @@ def _registered_directory_project(conn: sqlite3.Connection, workspace_path: Opti
             paths = projects.execute("SELECT id, primary_path FROM projects WHERE archived=0 AND primary_path IS NOT NULL").fetchall()
         matches = [project_id for project_id, path in paths
                    if Path(path).is_absolute() and Path(path).resolve() == directory]
+        # Since v1.0.8 every profile on the host shares one project store, so a directory binds only
+        # to a project the writing profile is attached to (as when each had its own projects.db).
+        from hermes_constants import get_hermes_home
+        matches = [project_id for project_id in matches
+                   if projects_db.is_active_project_id(get_hermes_home(), project_id)]
     except (OSError, RuntimeError, sqlite3.Error, ValueError):
         return None
     return matches[0] if len(matches) == 1 else None
