@@ -306,3 +306,26 @@ def test_scope_contract_rejects_before_write(tmp_path, monkeypatch):
                               parents=[dict(task_id=q_task, artifact='a.json', use='u', cross_project_reason='r')]),
                   ['t_missing'], 'does not exist')
             check(scope_block(project_id='p', workflow='release', parents=[]), [], 'registered', writer=set())
+
+
+def test_registry_ids_follow_the_shared_store(tmp_path, monkeypatch):
+    from hermes_cli import projects_db
+    from hermes_cli.kanban_dependency_contract.validation import registered_project_ids
+    monkeypatch.setenv('HERMES_HOME', str(tmp_path))
+    monkeypatch.setenv('HERMES_KANBAN_HOME', str(tmp_path))
+    kb.init_db()
+    other = tmp_path / 'profiles' / 'other'
+    other.mkdir(parents=True)
+    with projects_db.connect_closing(db_path=other / 'projects.db') as conn:  # that Profile's pre-sharing file
+        kept = projects_db.create_project(conn, name='Kept')
+        gone = projects_db.create_project(conn, name='Gone')
+    with kbc.connect_closing() as conn:
+        assert registered_project_ids(conn) == {kept, gone}  # no shared store yet: the file itself counts
+        monkeypatch.setenv('HERMES_HOME', str(other))
+        with projects_db.connect_closing():  # the Profile opens the host store once: its file is imported, kept
+            pass
+        assert registered_project_ids(conn) == {kept, gone}
+        with projects_db.connect_closing() as store:
+            projects_db.delete_project(store, gone)
+        assert registered_project_ids(conn) == {kept}  # the imported file no longer vouches for it
+        assert (other / 'projects.db').is_file()

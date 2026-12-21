@@ -18,10 +18,27 @@ def _board_owner_home(conn):
     return root
 
 
+def _imported_profiles(conn):
+    """Named Profiles whose pre-sharing projects.db the host's shared store has imported already."""
+    shared = _board_owner_home(conn) / 'projects.db'
+    try:
+        with closing(sqlite3.connect(shared.as_uri() + '?mode=ro', uri=True, timeout=0.5)) as store:
+            return {row[0].split(':', 1)[1] for row in store.execute(
+                "SELECT key FROM project_meta WHERE key LIKE 'migrated_profile:%'")}
+    except sqlite3.Error:
+        return set()
+
+
 def registered_project_ids(conn):
-    """Confirm native IDs from the root and named Profile registries, read-only."""
+    """Confirm native IDs from the host's registries, read-only.
+
+    Since v1.0.8 every Profile of the host shares <root>/projects.db and imports a named Profile's
+    older <root>/profiles/<name>/projects.db once, keeping the file. That file counts only until
+    then: afterwards it would keep vouching for projects deleted from the shared store."""
     root = _board_owner_home(conn)
-    registries = [root / 'projects.db', *(root / 'profiles').glob('*/projects.db')]
+    imported = _imported_profiles(conn)
+    registries = [root / 'projects.db', *(path for path in (root / 'profiles').glob('*/projects.db')
+                                          if path.parent.name not in imported)]
     registered = set()
     for path in registries:
         if not path.is_file():
