@@ -433,6 +433,13 @@ def _git_env(
     return env
 
 
+# Subcommands that take <index>.lock. A read-only call that times out says nothing
+# about who holds that lock, so only these may have it removed on timeout.
+_INDEX_LOCKING_COMMANDS = frozenset(
+    {"add", "rm", "read-tree", "checkout", "commit", "update-index", "write-tree"}
+)
+
+
 def _run_git(
     args: list[str],
     store: Path,
@@ -494,6 +501,10 @@ def _run_git(
             )
         return ok, stdout, stderr
     except subprocess.TimeoutExpired:
+        # run() has already killed and reaped the child: a lock it took can never be
+        # released by it, and every later call on that project fails "File exists".
+        if index_file is not None and args and args[0] in _INDEX_LOCKING_COMMANDS:
+            _unlink_quiet(Path(f"{index_file}.lock"))
         msg = f"git timed out after {timeout}s: {' '.join(cmd)}"
         logger.error(msg, exc_info=True)
         return False, "", msg
