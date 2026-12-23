@@ -34,11 +34,30 @@ def _delete_ref(store: Path, ref: str) -> bool:
     return ok
 
 
+def _device_renumbered_since(recorded_at: Optional[float]) -> bool:
+    """True when ``recorded_at`` predates the current boot.
+
+    ``st_dev`` is a per-boot number, not a volume identity: macOS allocates a
+    fresh one for every APFS volume at each boot. A parent identity recorded
+    before the current boot therefore carries a device number that no longer
+    exists, and only its inode can still be compared.
+    """
+    if not recorded_at:
+        return False
+    try:
+        import psutil
+        boot = psutil.boot_time()
+    except (ImportError, OSError, RuntimeError):
+        return False
+    return boot > 0 and recorded_at < boot
+
+
 def _workdir_is_observably_gone(
     workdir: str,
     parent_dev: Optional[int] = None,
     parent_ino: Optional[int] = None,
     require_parent_identity: bool = True,
+    identity_recorded_at: Optional[float] = None,
 ) -> bool:
     """True only when we can positively observe that ``workdir`` was removed.
 
@@ -73,6 +92,13 @@ def _workdir_is_observably_gone(
     (the frozen pre-v2 layout) pass ``require_parent_identity=False`` to
     keep the structural checks only.
 
+    The device half of that identity only holds within one boot: macOS hands
+    every APFS volume a fresh ``st_dev`` at boot, so a project last
+    checkpointed before the current boot sits in the very directory we
+    recorded, under a device number that no longer exists. When the identity
+    is known to predate the current boot (``identity_recorded_at``) the inode
+    alone must match; without a record time the full pair still does.
+
     Third, the (identity-confirmed) parent must actually carry information.
     Unmounting leaves classic static mount points (``/mnt/volume/proj``, an
     fstab entry, a container bind-mount) behind as *empty* directories, so an
@@ -100,7 +126,12 @@ def _workdir_is_observably_gone(
             return False
         if parent_dev is not None and parent_ino is not None:
             st = parent.stat()
-            if (st.st_dev, st.st_ino) != (parent_dev, parent_ino):
+            # Same directory: the recorded pair, or its inode under a device number
+            # the last boot has since replaced.
+            same_dir = (st.st_dev, st.st_ino) == (parent_dev, parent_ino) or (
+                st.st_ino == parent_ino and _device_renumbered_since(identity_recorded_at)
+            )
+            if not same_dir:
                 # A different directory is visible at the parent's path than
                 # the one the project lived in — the volume is detached (its
                 # underlay showing through) or was swapped. Not a deletion.
@@ -301,6 +332,10 @@ def _prune_checkpoints(
                 parent_dev = None
             if not isinstance(parent_ino, int) or isinstance(parent_ino, bool):
                 parent_ino = None
+            try:
+                last_touch = float(meta.get("last_touch", 0) or 0)
+            except (TypeError, ValueError):
+                last_touch = 0.0
             if (
                 delete_orphans
                 and (
@@ -309,13 +344,14 @@ def _prune_checkpoints(
                         workdir,
                         parent_dev=parent_dev,
                         parent_ino=parent_ino,
+                        # Written together with the parent identity.
+                        identity_recorded_at=last_touch or None,
                     )
                 )
                 and (orphan_allowlist is None or dir_hash in orphan_allowlist)
             ):
                 reason = "orphan"
             elif retention_days > 0:
-                last_touch = float(meta.get("last_touch", 0) or 0)
                 if last_touch > 0 and last_touch < cutoff:
                     reason = "stale"
             if reason is None:
