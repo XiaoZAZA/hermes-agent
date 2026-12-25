@@ -19,6 +19,7 @@ from agent.delegation_context import owned_kanban_task
 from agent.redact import redact_sensitive_text
 from hermes_cli.goals import judge_goal
 from tools.registry import no_cache_check_fn, registry, tool_error
+from tools.results import DEFAULT_RESULT_SIZE_CHARS
 from hermes_cli.config import cfg_get, load_config
 from hermes_cli.kanban_db_project_link import same_dir_workspace
 from tools.kanban_tools_schemas import (
@@ -742,7 +743,7 @@ def _handle_show(args: dict, **kw) -> str:
         }, ensure_ascii=False)
     with _board(args.get("board")) as (kb, conn):
         task = _existing_task(kb, conn, tid)
-        return json.dumps({
+        shown = {
             "task": _fields(task, _TASK_FIELDS),
             "parents": kb.parent_ids(conn, tid),
             # Non-terminal parents; on a running card this means the dependency
@@ -755,7 +756,12 @@ def _handle_show(args: dict, **kw) -> str:
             "events": [_fields(e, _EVENT_FIELDS) for e in kb.list_events(conn, tid)[-10:]],
             "runs": [_fields(r, _RUN_FIELDS) for r in kb.list_runs(conn, tid)],
             # Same string build_worker_context hands the dispatcher at spawn time.
-            "worker_context": kb.build_worker_context(conn, tid)}, ensure_ascii=False)
+            "worker_context": kb.build_worker_context(conn, tid)}
+        result = json.dumps(shown, ensure_ascii=False)
+        if len(result) > DEFAULT_RESULT_SIZE_CHARS:
+            # Every long field is in here twice; the context's copy is the one to shorten.
+            result = json.dumps({**shown, "worker_context": kb.build_worker_context(conn, tid, compact=True)}, ensure_ascii=False)
+        return result
 
 
 @_kanban_handler("kanban_list")
