@@ -39,8 +39,19 @@ PACKAGE_MARKER = ".hermes-package.json"
 INSTALL_ORIGIN = ".hermes-origin.json"
 #: The whole published folder; the loader reads at most a 16 MB ``plugin.js`` from it.
 TREE_MAX_BYTES = 64 * 1024 * 1024
-#: Folders a root-layout half never publishes (Electron's ``ROOT_LAYOUT_SKIP`` matches).
-ROOT_LAYOUT_SKIP = (".git", "__pycache__")
+#: Folders/files a root-layout half never publishes (Electron's ``ROOT_LAYOUT_SKIP`` matches).
+ROOT_LAYOUT_SKIP = (
+    ".git",
+    "__pycache__",
+    "node_modules",
+    ".worktrees",
+    ".venv",
+    "venv",
+    ".pytest_cache",
+    ".mypy_cache",
+    ".ruff_cache",
+    ".DS_Store",
+)
 _GIT_ORIGIN = re.compile(r'\[remote "origin"\][^[]*?url\s*=\s*(\S+)')
 #: Electron's ``MANIFEST_VERSION``: the ``version:`` line of ``plugin.yaml``, matched rather than parsed so both
 #: writers stamp the same value.
@@ -172,6 +183,7 @@ def check_desktop_tree(source: Path, base: Path, *, linked_root: bool = False,
     total = 0
     for folder, dirs, files in os.walk(source):
         dirs[:] = [n for n in dirs if n not in skip]
+        files = [n for n in files if n not in skip]
         for entry in (Path(folder) / n for n in dirs + files):
             if _is_link(entry):
                 return f"The desktop plugin contains a link ({entry.relative_to(base)}); links are not installed."
@@ -447,7 +459,14 @@ def _package_profile(hermes_root: Path, package_dir: Path) -> str:
 
 
 def _homes(hermes_root: Path) -> list[Path]:
-    return [hermes_root, *(hermes_root / "profiles" / name for name in _list_dirs(hermes_root / "profiles"))]
+    return [
+        hermes_root,
+        *(
+            hermes_root / "profiles" / name
+            for name in _list_dirs(hermes_root / "profiles")
+            if not name.startswith(".")
+        ),
+    ]
 
 
 def _followed_packages(homes: list[Path], app_root: Path) -> list[tuple[str, Path]]:

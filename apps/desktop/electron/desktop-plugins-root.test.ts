@@ -71,6 +71,18 @@ describe('migrateProfileScopedDesktopPlugins', () => {
     expect(fs.readFileSync(path.join(appRoot, 'hello', 'plugin.js'), 'utf8')).toBe('root copy')
     expect(fs.existsSync(scoped)).toBe(true)
   })
+
+  it('ignores dot-prefixed profile folders such as .deleted', async () => {
+    const home = makeHome()
+    const appRoot = path.join(home, 'desktop-plugins')
+    const deleted = path.join(home, 'profiles', '.deleted', 'desktop-plugins', 'stale', 'plugin.js')
+    write(deleted, 'export default {}')
+    fs.mkdirSync(appRoot, { recursive: true })
+
+    expect(await migrateProfileScopedDesktopPlugins(home, appRoot)).toEqual([])
+    expect(fs.existsSync(path.join(appRoot, 'stale'))).toBe(false)
+    expect(fs.existsSync(deleted)).toBe(true)
+  })
 })
 
 describe('reconcileUnifiedDesktopHalves', () => {
@@ -852,6 +864,31 @@ describe('desktop tree publication', () => {
       } finally {
         warn.mockRestore()
       }
+    }
+  )
+
+  it.skipIf(process.platform === 'win32')(
+    're-copies a linked checkout when a repointed symlink target changes after matching bytes',
+    async () => {
+      const home = makeHome()
+      const appRoot = path.join(home, 'desktop-plugins')
+      const checkout = path.join(home, 'src', 'media')
+      write(path.join(checkout, 'builds', 'a.js'), 'export default "v1"')
+      write(path.join(checkout, 'builds', 'b.js'), 'export default "v1"')
+      fs.mkdirSync(path.join(checkout, 'desktop'), { recursive: true })
+      fs.symlinkSync(path.join(checkout, 'builds', 'a.js'), path.join(checkout, 'desktop', 'plugin.js'))
+      fs.mkdirSync(path.join(home, 'plugins'), { recursive: true })
+      fs.symlinkSync(checkout, path.join(home, 'plugins', 'media'))
+
+      expect(await reconcileUnifiedDesktopHalves(home, appRoot)).toEqual([path.join(appRoot, 'media')])
+
+      fs.rmSync(path.join(checkout, 'desktop', 'plugin.js'))
+      fs.symlinkSync(path.join(checkout, 'builds', 'b.js'), path.join(checkout, 'desktop', 'plugin.js'))
+      expect(await reconcileUnifiedDesktopHalves(home, appRoot)).toEqual([])
+
+      write(path.join(checkout, 'builds', 'b.js'), 'export default "v2"')
+      expect(await reconcileUnifiedDesktopHalves(home, appRoot)).toEqual([path.join(appRoot, 'media')])
+      expect(fs.readFileSync(path.join(appRoot, 'media', 'plugin.js'), 'utf8')).toBe('export default "v2"')
     }
   )
 })

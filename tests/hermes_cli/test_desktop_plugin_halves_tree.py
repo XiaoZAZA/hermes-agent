@@ -45,3 +45,20 @@ def test_a_linked_dev_checkout_still_publishes_its_desktop_folder(tmp_path):
 
     assert reconcile_desktop_halves(root, app_root) == [str(app_root / "media")]
     assert (app_root / "media" / "plugin.js").read_text(encoding="utf-8") == "export default {}"
+
+
+def test_a_root_layout_package_skips_ignored_files_and_dangling_links_in_root_layout_skip(tmp_path):
+    root, app_root = tmp_path / "hermes", tmp_path / "hermes" / "desktop-plugins"
+    pkg = root / "plugins" / "radar"
+    pkg.mkdir(parents=True)
+    (pkg / "plugin.yaml").write_text("name: radar\n", encoding="utf-8")
+    (pkg / "plugin.js").write_text("export default {}", encoding="utf-8")
+    (pkg / ".DS_Store").write_text("junk", encoding="utf-8")
+    (pkg / ".venv").symlink_to(tmp_path / "missing-venv")
+
+    report = reconcile_desktop_halves_report(root, app_root)
+    assert report["touched"] == [str(app_root / "radar")]
+    assert report["refused"] == []
+    assert (app_root / "radar" / "plugin.js").is_file()
+    assert not (app_root / "radar" / ".DS_Store").exists()
+    assert not (app_root / "radar" / ".venv").exists()

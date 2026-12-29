@@ -187,7 +187,9 @@ export async function localHomes(
   hermesHome: string,
   isLaunched: LaunchedProfilePredicate = NOT_LAUNCHED
 ): Promise<string[]> {
-  const profiles = (await listDirs(path.join(hermesHome, 'profiles'))).filter(name => !isLaunched(name.toLowerCase()))
+  const profiles = (await listDirs(path.join(hermesHome, 'profiles'))).filter(
+    name => !name.startsWith('.') && !isLaunched(name.toLowerCase())
+  )
 
   return [
     ...(isLaunched('default') ? [] : [hermesHome]),
@@ -217,7 +219,7 @@ async function migrateProfileScoped(
 
   for (const profile of await listDirs(path.join(hermesHome, 'profiles'))) {
     // A sandbox can write its own profile folder; never lift code out of it.
-    if (isLaunched(profile.toLowerCase())) {
+    if (profile.startsWith('.') || isLaunched(profile.toLowerCase())) {
       continue
     }
 
@@ -367,9 +369,20 @@ async function desktopHalfEntry(
   return null
 }
 
-/** A root-layout half publishes the package root, never its clone's `.git` or
- *  the agent half's `__pycache__` (the gateway's `ROOT_LAYOUT_SKIP`). */
-const ROOT_LAYOUT_SKIP = new Set(['.git', '__pycache__'])
+/** A root-layout half publishes the package root, never VCS/build/dev caches or
+ *  agent-only artifacts (kept in lockstep with the gateway's `ROOT_LAYOUT_SKIP`). */
+const ROOT_LAYOUT_SKIP = new Set([
+  '.git',
+  '__pycache__',
+  'node_modules',
+  '.worktrees',
+  '.venv',
+  'venv',
+  '.pytest_cache',
+  '.mypy_cache',
+  '.ruff_cache',
+  '.DS_Store'
+])
 
 export const rootLayoutFilter = (src: string) => !ROOT_LAYOUT_SKIP.has(path.basename(src))
 

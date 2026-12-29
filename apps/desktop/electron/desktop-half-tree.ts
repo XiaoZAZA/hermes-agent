@@ -14,9 +14,34 @@ import { PACKAGE_MARKER } from '../../shared/src/desktop-plugin-files'
 export const DESKTOP_TREE_MAX_BYTES = 64 * 1024 * 1024
 
 const COMPARE_CHUNK = 1024 * 1024
+const COPY_HOLDS_CONCURRENCY = 8
+const VERIFIED_TREE_CACHE_MAX = 256
 
-/** One published entry: `[kind, size]`. */
-type TreeEntry = readonly ['file' | 'link', number]
+/** One published entry: `[kind, size, mtimeMs, ctimeMs, ino]`. */
+type TreeEntry = readonly ['file' | 'link', number, number, number, number]
+
+/** In-process cache of byte-verified `(sourceDir, target)` tree stat fingerprints so repeated
+ *  reconcile passes skip re-reading unchanged files while any content/stat change re-verifies. */
+const verifiedTreeFingerprints = new Map<string, string>()
+
+function treeFingerprint(listing: Map<string, TreeEntry>): string {
+  return [...listing.entries()]
+    .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+    .map(([rel, [kind, size, mtimeMs, ctimeMs, ino]]) => `${rel}\0${kind}:${size}:${mtimeMs}:${ctimeMs}:${ino}`)
+    .join('\n')
+}
+
+function rememberVerifiedTree(key: string, fingerprint: string): void {
+  if (verifiedTreeFingerprints.size >= VERIFIED_TREE_CACHE_MAX) {
+    const oldest = verifiedTreeFingerprints.keys().next().value
+
+    if (oldest !== undefined) {
+      verifiedTreeFingerprints.delete(oldest)
+    }
+  }
+
+  verifiedTreeFingerprints.set(key, fingerprint)
+}
 
 /** The files a publication of `folder` holds, by `/`-separated relative path: names `skip` (a root-layout
  *  half's `ROOT_LAYOUT_SKIP`) leaves out at any depth and the top-level marker are not part of the half, and
@@ -38,18 +63,19 @@ async function treeListing(folder: string, skip: ReadonlySet<string>): Promise<M
         }
 
         if (entry.isSymbolicLink()) {
-          listing.set(rel, ['link', 0])
+          const stat = await fs.promises.lstat(path.join(dir, entry.name))
+          listing.set(rel, ['link', 0, stat.mtimeMs, stat.ctimeMs, stat.ino])
         } else if (entry.isDirectory()) {
           pending.push([path.join(dir, entry.name), `${rel}/`])
         } else {
-          const { size } = await fs.promises.lstat(path.join(dir, entry.name))
-          total += size
+          const stat = await fs.promises.lstat(path.join(dir, entry.name))
+          total += stat.size
 
           if (total > DESKTOP_TREE_MAX_BYTES) {
             return null
           }
 
-          listing.set(rel, ['file', size])
+          listing.set(rel, ['file', stat.size, stat.mtimeMs, stat.ctimeMs, stat.ino])
         }
       }
     }
@@ -102,6 +128,7 @@ export async function copyHolds(
   skip: ReadonlySet<string>,
   plain: boolean
 ): Promise<boolean> {
+  const cacheKey = `${path.resolve(sourceDir)}\0${path.resolve(target)}\0${plain ? '1' : '0'}\0${[...skip].sort().join(',')}`
   const [listing, copy] = await Promise.all([treeListing(sourceDir, skip), treeListing(target, skip)])
 
   if (
@@ -111,13 +138,44 @@ export async function copyHolds(
     [...listing].some(([rel, [kind, size]]) => copy.get(rel)?.[0] !== kind || copy.get(rel)?.[1] !== size) ||
     (plain && [...listing.values()].some(([kind]) => kind === 'link'))
   ) {
+    verifiedTreeFingerprints.delete(cacheKey)
+
     return false
   }
 
-  for (const [rel, [kind]] of listing) {
-    if (!(await sameEntry(kind, sourceDir, target, rel))) {
-      return false
+  const hasLink = [...listing.values()].some(([kind]) => kind === 'link')
+  const fingerprint = hasLink ? null : `${treeFingerprint(listing)}\n---\n${treeFingerprint(copy)}`
+
+  if (fingerprint !== null && verifiedTreeFingerprints.get(cacheKey) === fingerprint) {
+    return true
+  }
+
+  const entries = [...listing.entries()]
+  let cursor = 0
+  let matched = true
+
+  const worker = async () => {
+    while (matched && cursor < entries.length) {
+      const [rel, [kind]] = entries[cursor++]
+
+      if (!(await sameEntry(kind, sourceDir, target, rel))) {
+        matched = false
+      }
     }
+  }
+
+  await Promise.all(Array.from({ length: Math.min(COPY_HOLDS_CONCURRENCY, entries.length) }, worker))
+
+  if (!matched) {
+    verifiedTreeFingerprints.delete(cacheKey)
+
+    return false
+  }
+
+  if (fingerprint !== null) {
+    rememberVerifiedTree(cacheKey, fingerprint)
+  } else {
+    verifiedTreeFingerprints.delete(cacheKey)
   }
 
   return true
