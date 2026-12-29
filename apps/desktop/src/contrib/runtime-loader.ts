@@ -318,12 +318,18 @@ function codeRanges(source: string): Array<[number, number]> {
 
 /** True when *at* sits inside a code range (ordered, non-overlapping). */
 function inCode(ranges: Array<[number, number]>, at: number): boolean {
-  for (const [start, end] of ranges) {
-    if (at < start) {
-      return false
-    }
+  let lo = 0
+  let hi = ranges.length - 1
 
-    if (at < end) {
+  while (lo <= hi) {
+    const mid = (lo + hi) >>> 1
+    const [start, end] = ranges[mid]
+
+    if (at < start) {
+      hi = mid - 1
+    } else if (at >= end) {
+      lo = mid + 1
+    } else {
       return true
     }
   }
@@ -333,9 +339,8 @@ function inCode(ranges: Array<[number, number]>, at: number): boolean {
 
 /** Rewrite ONLY exact entries from sdkImportMap() to their
  *  live shim blob URLs — never occurrences inside strings/comments. */
-function rewriteSpecifiers(source: string): string {
+function rewriteSpecifiers(source: string, ranges: Array<[number, number]> = codeRanges(source)): string {
   const map = sdkImportMap()
-  const ranges = codeRanges(source)
 
   return source.replace(importSpecifierRe(), (whole, pre, quote, spec, offset) =>
     Object.hasOwn(map, spec) && inCode(ranges, Number(offset)) ? `${pre}${quote}${map[spec]}${quote}` : whole
@@ -349,10 +354,9 @@ function rewriteSpecifiers(source: string): string {
  *  evaluated from, and a URL scheme (`import 'https://…'`) is a second stage
  *  the admission lint must never be able to wave through — the loader is the
  *  last tripwire for catalog installs. */
-function unsupportedImports(source: string): string[] {
+function unsupportedImports(source: string, ranges: Array<[number, number]> = codeRanges(source)): string[] {
   const map = sdkImportMap()
   const unsupported = new Set<string>()
-  const ranges = codeRanges(source)
 
   for (const m of source.matchAll(importSpecifierRe())) {
     const spec = m[3]
@@ -399,7 +403,8 @@ export async function loadRuntimePlugin(
   installPluginSdk()
 
   try {
-    const unsupported = unsupportedImports(source)
+    const ranges = codeRanges(source)
+    const unsupported = unsupportedImports(source, ranges)
 
     if (unsupported.length > 0) {
       throw new Error(
@@ -408,7 +413,7 @@ export async function loadRuntimePlugin(
       )
     }
 
-    const url = URL.createObjectURL(new Blob([rewriteSpecifiers(source)], { type: 'text/javascript' }))
+    const url = URL.createObjectURL(new Blob([rewriteSpecifiers(source, ranges)], { type: 'text/javascript' }))
 
     let mod: { default?: HermesPlugin }
     let deadline: ReturnType<typeof setTimeout> | undefined
@@ -610,21 +615,14 @@ interface PackageMarker {
   version?: string
 }
 
-/** The installer-written JSON files in a plugin folder, parsed (`null` when absent or unreadable), from one
- *  listing of the folder. */
-async function readFolderJson(
+type DirEntries = Awaited<ReturnType<Window['hermesDesktop']['readDir']>>['entries']
+
+/** Parse installer-written JSON files from an already-fetched folder listing. */
+async function readFolderJsonFromEntries(
   desktop: Window['hermesDesktop'],
-  folder: string,
+  entries: DirEntries,
   names: readonly string[]
 ): Promise<(null | Record<string, unknown>)[]> {
-  let entries: Awaited<ReturnType<Window['hermesDesktop']['readDir']>>['entries']
-
-  try {
-    ;({ entries } = await desktop.readDir(folder))
-  } catch {
-    return names.map(() => null)
-  }
-
   return Promise.all(
     names.map(async name => {
       const file = entries.find(entry => entry.name === name && !entry.isDirectory)
@@ -644,6 +642,24 @@ async function readFolderJson(
       }
     })
   )
+}
+
+/** The installer-written JSON files in a plugin folder, parsed (`null` when absent or unreadable), from one
+ *  listing of the folder. */
+async function readFolderJson(
+  desktop: Window['hermesDesktop'],
+  folder: string,
+  names: readonly string[]
+): Promise<(null | Record<string, unknown>)[]> {
+  let entries: DirEntries
+
+  try {
+    ;({ entries } = await desktop.readDir(folder))
+  } catch {
+    return names.map(() => null)
+  }
+
+  return readFolderJsonFromEntries(desktop, entries, names)
 }
 
 const nonEmpty = (value: unknown) => (typeof value === 'string' && value ? value : undefined)
@@ -670,14 +686,15 @@ function packageMarker(parsed: null | Record<string, unknown>): null | PackageMa
     : null
 }
 
-/** What a plugin folder is, from the files its installer wrote: a package's desktop half (the marker), or a
- *  standalone plugin, which carries the catalog entry it was installed from, if any. A scan reads this for a
- *  new folder and, on a reload, again for a known one: an install can change what a loaded folder is. */
-async function readFolderIdentity(
-  desktop: Window['hermesDesktop'],
-  folder: string
-): Promise<Pick<DiskPlugin, 'defaultEnabled' | 'packageName' | 'packageOrigin' | 'packageVersion' | 'sourceFile'>> {
-  const [markerJson, originJson] = await readFolderJson(desktop, folder, [PACKAGE_MARKER, INSTALL_ORIGIN])
+type FolderIdentity = Pick<
+  DiskPlugin,
+  'defaultEnabled' | 'packageName' | 'packageOrigin' | 'packageVersion' | 'sourceFile'
+>
+
+function buildFolderIdentity(
+  markerJson: null | Record<string, unknown>,
+  originJson: null | Record<string, unknown>
+): FolderIdentity {
   const marker = packageMarker(markerJson)
   const standalone = !marker && originJson ? packageOrigin(originJson) : undefined
 
@@ -689,6 +706,25 @@ async function readFolderIdentity(
     packageVersion: marker?.version,
     sourceFile: marker?.linkedSource ? `${marker.linkedSource}/plugin.js` : undefined
   }
+}
+
+/** What a plugin folder is, from an already-fetched listing of the folder. */
+async function readFolderIdentityFromEntries(
+  desktop: Window['hermesDesktop'],
+  entries: DirEntries
+): Promise<FolderIdentity> {
+  const [markerJson, originJson] = await readFolderJsonFromEntries(desktop, entries, [PACKAGE_MARKER, INSTALL_ORIGIN])
+
+  return buildFolderIdentity(markerJson, originJson)
+}
+
+/** What a plugin folder is, from the files its installer wrote: a package's desktop half (the marker), or a
+ *  standalone plugin, which carries the catalog entry it was installed from, if any. A scan reads this for a
+ *  new folder and, on a reload, again for a known one: an install can change what a loaded folder is. */
+async function readFolderIdentity(desktop: Window['hermesDesktop'], folder: string): Promise<FolderIdentity> {
+  const [markerJson, originJson] = await readFolderJson(desktop, folder, [PACKAGE_MARKER, INSTALL_ORIGIN])
+
+  return buildFolderIdentity(markerJson, originJson)
 }
 
 interface DiskPlugin {
@@ -762,14 +798,26 @@ async function readPluginSourceText(file: string): Promise<string> {
   return result.text
 }
 
+type PrefetchedPluginSource = { error: unknown; ok: false } | { ok: true; text: string }
+
 /** Returns false when the entry file could not be read (vanished mid-read) so
  *  the caller can reconcile/unload the registration instead of retaining a
  *  live ghost for a missing entry. */
-async function loadDiskPlugin(entry: DiskPlugin): Promise<boolean> {
+async function loadDiskPlugin(entry: DiskPlugin, prefetched?: PrefetchedPluginSource): Promise<boolean> {
   const prevId = entry.id
 
   try {
-    const text = await readPluginSourceText(entry.file)
+    let text: string
+
+    if (prefetched) {
+      if (!prefetched.ok) {
+        throw prefetched.error
+      }
+
+      text = prefetched.text
+    } else {
+      text = await readPluginSourceText(entry.file)
+    }
 
     const id = await loadRuntimePlugin(text, entry.origin, {
       defaultEnabled: entry.defaultEnabled,
@@ -936,7 +984,7 @@ async function resyncLinkedDiskPlugins(): Promise<void> {
  *  file: an installer that atomically replaces a plugin folder keeps the
  *  same path, so the fs watch on the old inode never fires and the stale
  *  module would otherwise stay live until restart (#91503). */
-async function scanDiskPlugins(reloadKnown = false): Promise<void> {
+async function scanDiskPlugins(reloadKnown = false, prefetchedRoots?: Promise<DiskRoot[]>): Promise<void> {
   const desktop = window.hermesDesktop
 
   if (!desktop) {
@@ -954,16 +1002,20 @@ async function scanDiskPlugins(reloadKnown = false): Promise<void> {
     await scanInFlight
   }
 
-  scanInFlight = scanOnce(desktop, reloadKnown).finally(() => {
+  scanInFlight = scanOnce(desktop, reloadKnown, prefetchedRoots).finally(() => {
     scanInFlight = null
   })
 
   return scanInFlight
 }
 
-async function scanOnce(desktop: NonNullable<Window['hermesDesktop']>, reloadKnown: boolean): Promise<void> {
+async function scanOnce(
+  desktop: NonNullable<Window['hermesDesktop']>,
+  reloadKnown: boolean,
+  prefetchedRoots?: Promise<DiskRoot[]>
+): Promise<void> {
   try {
-    const roots = await diskRoots()
+    const roots = prefetchedRoots ? await prefetchedRoots : await diskRoots()
 
     if (roots.length === 0) {
       return
@@ -984,18 +1036,57 @@ async function scanOnce(desktop: NonNullable<Window['hermesDesktop']>, reloadKno
       // (first loaded wins) is the same on every launch.
       const folders = entries.filter(e => e.isDirectory).sort((a, b) => a.name.localeCompare(b.name))
 
-      for (const dir of folders) {
-        let file: string | null
+      // Inspect folder listings, metadata, and plugin sources in parallel to
+      // collapse IPC round-trips, while keeping module evaluation sequential in
+      // sorted folder order below so duplicate-id ownership stays deterministic.
+      const inspected = await Promise.all(
+        folders.map(async dir => {
+          let file: string | null
+          let folderEntries: DirEntries | null = null
 
-        try {
-          file = await resolveDiskPluginEntry(desktop, dir.path, root.entrySegments)
-        } catch {
-          continue // Folder changed during the metadata walk; the next tick reconciles.
+          try {
+            if (root.entrySegments.length === 1) {
+              ;({ entries: folderEntries } = await desktop.readDir(dir.path))
+              const match = folderEntries.find(candidate => candidate.name === root.entrySegments[0])
+              file = match && !match.isDirectory ? match.path : null
+            } else {
+              file = await resolveDiskPluginEntry(desktop, dir.path, root.entrySegments)
+            }
+          } catch {
+            return null // Folder changed during the metadata walk; the next tick reconciles.
+          }
+
+          if (!file) {
+            return null // Ordinary agent package with no Desktop half — not an error.
+          }
+
+          const known = disk.get(file)
+
+          if (known && !reloadKnown) {
+            return { dir, file, identity: null as FolderIdentity | null, source: undefined as PrefetchedPluginSource | undefined }
+          }
+
+          const identityPromise = folderEntries
+            ? readFolderIdentityFromEntries(desktop, folderEntries)
+            : readFolderIdentity(desktop, dir.path)
+          const sourcePromise: Promise<PrefetchedPluginSource> = readPluginSourceText(file).then(
+            text => ({ ok: true as const, text }),
+            error => ({ ok: false as const, error })
+          )
+          const [identity, source] = await Promise.all([identityPromise, sourcePromise])
+
+          return { dir, file, identity, source }
+        })
+      )
+
+      const toWatch: DiskPlugin[] = []
+
+      for (const item of inspected) {
+        if (!item) {
+          continue
         }
 
-        if (!file) {
-          continue // Ordinary agent package with no Desktop half — not an error.
-        }
+        const { dir, file, identity, source } = item
 
         seen.add(file)
 
@@ -1006,11 +1097,12 @@ async function scanOnce(desktop: NonNullable<Window['hermesDesktop']>, reloadKno
             // An install can change what a loaded folder is after it loaded (a catalog install adopting a
             // copy an older build left, a Force reinstall that makes it a package's half or a standalone
             // plugin): re-read it, or the card keeps offering Install until restart.
-            Object.assign(known, await readFolderIdentity(desktop, dir.path))
+            if (identity) {
+              Object.assign(known, identity)
+            }
 
-            if (await loadDiskPlugin(known)) {
-              await watchDiskPluginFile(desktop, known)
-              await watchDiskPluginSource(desktop, known)
+            if (await loadDiskPlugin(known, source)) {
+              toWatch.push(known)
             }
           }
 
@@ -1021,21 +1113,28 @@ async function scanOnce(desktop: NonNullable<Window['hermesDesktop']>, reloadKno
           file,
           id: null,
           origin: dir.name,
-          ...(await readFolderIdentity(desktop, dir.path)),
+          ...(identity ?? {}),
           sourceWatchId: null,
           watchId: null
         }
 
         disk.set(file, record)
 
-        if (!(await loadDiskPlugin(record))) {
+        if (!(await loadDiskPlugin(record, source))) {
           disk.delete(file)
 
           continue
         }
 
-        await watchDiskPluginFile(desktop, record)
-        await watchDiskPluginSource(desktop, record)
+        toWatch.push(record)
+      }
+
+      if (toWatch.length > 0) {
+        await Promise.all(
+          toWatch.map(record =>
+            Promise.all([watchDiskPluginFile(desktop, record), watchDiskPluginSource(desktop, record)])
+          )
+        )
       }
     }
 
@@ -1177,12 +1276,12 @@ export function watchRuntimePlugins(): void {
 
   // True only when EVERY root is fs-watched — a partially watched set keeps
   // the poll alive so unwatched roots still reconcile new/removed folders.
-  const startDirWatches = async (): Promise<boolean> => {
+  const startDirWatches = async (prefetchedRoots?: Promise<DiskRoot[]>): Promise<boolean> => {
     if (!desktop.watchDirectory) {
       return false
     }
 
-    const roots = await diskRoots()
+    const roots = prefetchedRoots ? await prefetchedRoots : await diskRoots()
 
     if (roots.length === 0) {
       return false
@@ -1208,8 +1307,9 @@ export function watchRuntimePlugins(): void {
   }
 
   let lastPollAt = Date.now()
-  void scanDiskPlugins().then(() => $diskPluginsScanPending.set(false))
-  void startDirWatches().then(watched => {
+  const initialRoots = diskRoots()
+  void scanDiskPlugins(false, initialRoots).then(() => $diskPluginsScanPending.set(false))
+  void startDirWatches(initialRoots).then(watched => {
     if (watched) {
       return
     }

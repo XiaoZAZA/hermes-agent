@@ -150,17 +150,42 @@ export function registerFsIpc({
     return ensureDir(path.join(base, dirName))
   }
 
+  const DESKTOP_PLUGINS_ROOT_RECONCILE_TTL_MS = 2_000
+  let desktopPluginsRootInFlight: Promise<string> | null = null
+  let desktopPluginsReconciledAt = 0
+
   // The standalone desktop-plugin root is APP-level, never profile-scoped: a
   // desktop plugin extends this app, not an agent, so it must stay installed
   // and loaded whichever profile / gateway / machine the window is pointed at.
   // Earlier builds scoped it per profile; anything left in those folders is
   // moved up once so it does not silently vanish on a profile switch.
   async function desktopPluginsRoot(): Promise<string> {
-    const root = await ensureDir(path.join(hermesHome, DESKTOP_PLUGINS_DIR))
-    await migrateProfileScopedDesktopPlugins(hermesHome, root, isLaunchedProfile)
-    await reconcileUnifiedDesktopHalves(hermesHome, root, isLaunchedProfile)
+    if (desktopPluginsRootInFlight) {
+      return desktopPluginsRootInFlight
+    }
 
-    return root
+    const rootPath = path.join(hermesHome, DESKTOP_PLUGINS_DIR)
+
+    if (desktopPluginsReconciledAt > 0 && Date.now() - desktopPluginsReconciledAt < DESKTOP_PLUGINS_ROOT_RECONCILE_TTL_MS) {
+      return ensureDir(rootPath)
+    }
+
+    const run = (async () => {
+      const root = await ensureDir(rootPath)
+      await migrateProfileScopedDesktopPlugins(hermesHome, root, isLaunchedProfile)
+      await reconcileUnifiedDesktopHalves(hermesHome, root, isLaunchedProfile)
+      desktopPluginsReconciledAt = Date.now()
+
+      return root
+    })().finally(() => {
+      if (desktopPluginsRootInFlight === run) {
+        desktopPluginsRootInFlight = null
+      }
+    })
+
+    desktopPluginsRootInFlight = run
+
+    return run
   }
 
   ipcMain.handle('hermes:fs:desktopPluginsRoot', async () => desktopPluginsRoot())
@@ -171,22 +196,25 @@ export function registerFsIpc({
   // packages' halves it refused too, so the install dialog can say so.
   ipcMain.handle('hermes:fs:reconcileDesktopPlugins', async () => {
     const root = await ensureDir(path.join(hermesHome, DESKTOP_PLUGINS_DIR))
+    const report = await reconcileDesktopHalvesReport(hermesHome, root, isLaunchedProfile)
+    desktopPluginsReconciledAt = Date.now()
 
-    return reconcileDesktopHalvesReport(hermesHome, root, isLaunchedProfile)
+    return report
   })
 
   // "Use vX in the app": make the app's one copy of a package the desktop half from that agent's
   // installed package. The user's explicit pick; later reconciles keep following it.
   ipcMain.handle('hermes:fs:adoptDesktopHalf', async (_event, payload) => {
     const root = await ensureDir(path.join(hermesHome, DESKTOP_PLUGINS_DIR))
-
-    return adoptDesktopHalf(
+    const report = await adoptDesktopHalf(
       hermesHome,
       root,
       String(payload?.profile ?? ''),
       String(payload?.name ?? ''),
       isLaunchedProfile
     )
+
+    return report
   })
 
   // The LOCAL logs root (`<HERMES_HOME>/logs`, profile-aware) — the error

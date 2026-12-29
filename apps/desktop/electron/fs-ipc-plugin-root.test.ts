@@ -24,9 +24,20 @@ vi.mock('./desktop-plugin-install', () => ({ installDesktopPluginFromGit: vi.fn(
 
 import { registerFsIpc } from './fs-ipc'
 
-const home = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-fs-ipc-root-'))
+const homes: string[] = []
 
-afterAll(() => fs.rmSync(home, { force: true, recursive: true }))
+function makeHome(): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hermes-fs-ipc-root-'))
+  homes.push(dir)
+
+  return dir
+}
+
+afterAll(() => {
+  for (const dir of homes.splice(0)) {
+    fs.rmSync(dir, { force: true, recursive: true })
+  }
+})
 
 function write(file: string, text: string) {
   fs.mkdirSync(path.dirname(file), { recursive: true })
@@ -34,6 +45,7 @@ function write(file: string, text: string) {
 }
 
 it('the plugin root takes nothing from a home the sandbox check names', async () => {
+  const home = makeHome()
   write(path.join(home, 'profiles', 'work', 'plugins', 'planted', 'desktop', 'plugin.js'), 'export default {}')
   write(path.join(home, 'profiles', 'work', 'desktop-plugins', 'scoped', 'plugin.js'), 'export default {}')
   write(path.join(home, 'profiles', 'other', 'plugins', 'fine', 'desktop', 'plugin.js'), 'export default {}')
@@ -58,4 +70,36 @@ it('the plugin root takes nothing from a home the sandbox check names', async ()
   expect(fs.existsSync(path.join(root, 'scoped'))).toBe(false)
   // The sandboxed home keeps its own files: nothing was moved out of it.
   expect(fs.existsSync(path.join(home, 'profiles', 'work', 'desktop-plugins', 'scoped', 'plugin.js'))).toBe(true)
+})
+
+it('adoptDesktopHalf does not suppress the next full desktopPluginsRoot reconcile, while reconcileDesktopPlugins bypasses TTL', async () => {
+  const home = makeHome()
+  write(path.join(home, 'plugins', 'picked', 'desktop', 'plugin.js'), 'export default "picked"')
+  write(path.join(home, 'plugins', 'extra', 'desktop', 'plugin.js'), 'export default "extra"')
+  write(path.join(home, 'profiles', 'other', 'desktop-plugins', 'moved', 'plugin.js'), 'export default "moved"')
+
+  registerFsIpc({
+    directoryExists: value => fs.existsSync(value),
+    expandUserPath: value => value,
+    hermesHome: home,
+    isLaunchedProfile: () => false,
+    readActiveDesktopProfile: () => null,
+    resolveGitBinary: () => 'git',
+    resolveRequestedPathForIpc: value => value
+  })
+
+  await electron.handlers.get('hermes:fs:adoptDesktopHalf')!({}, { profile: 'default', name: 'picked' })
+
+  const root = String(await electron.handlers.get('hermes:fs:desktopPluginsRoot')!({}))
+
+  expect(fs.existsSync(path.join(root, 'picked', 'plugin.js'))).toBe(true)
+  expect(fs.existsSync(path.join(root, 'extra', 'plugin.js'))).toBe(true)
+  expect(fs.existsSync(path.join(root, 'moved', 'plugin.js'))).toBe(true)
+
+  write(path.join(home, 'plugins', 'later', 'desktop', 'plugin.js'), 'export default "later"')
+  await electron.handlers.get('hermes:fs:desktopPluginsRoot')!({})
+  expect(fs.existsSync(path.join(root, 'later'))).toBe(false)
+
+  await electron.handlers.get('hermes:fs:reconcileDesktopPlugins')!({})
+  expect(fs.existsSync(path.join(root, 'later', 'plugin.js'))).toBe(true)
 })
